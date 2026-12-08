@@ -61,6 +61,9 @@ struct NotchView: View {
     // deepseek-v4-flash review caught this: body re-runs ~every state
     // change, each one starts a fresh publisher → no rotation.
     private let carouselTimer = Timer.publish(every: 2.0, on: .main, in: .common).autoconnect()
+    /// Drives the live agent peek carousel. Same 2s cadence as the header
+    /// icon carousel: every active agent gets one turn, then the peek closes.
+    private let peekRotationTimer = Timer.publish(every: 2.0, on: .main, in: .common).autoconnect()
     @AppStorage(AppSettings.notchAppearanceStyleKey) private var notchAppearanceStyleRaw = NotchAppearanceStyle.adaptiveArtwork.rawValue
     @AppStorage(AppSettings.musicEdgeGlowEnabledKey) private var musicEdgeGlowEnabled = false
     @AppStorage(AppSettings.musicAudioReactiveGlowEnabledKey) private var musicAudioReactiveGlowEnabled = false
@@ -275,6 +278,9 @@ struct NotchView: View {
             handleProcessingChange()
             handleWaitingForInputChange(instances)
             refreshLiveAgentPeek(instances)
+        }
+        .onReceive(peekRotationTimer) { _ in
+            advanceLiveAgentPeek()
         }
         .onChange(of: sessionMonitor.completionNotification) { _, notification in
             guard let notification else { return }
@@ -1670,6 +1676,21 @@ struct NotchView: View {
         )
     }
 
+    /// Auto-advance the live agent peek on each 2s tick: show the next
+    /// active agent, and close the peek once the tail is reached. Single
+    /// agent sessions keep the plain 3s auto-hide (no rotation). Manual
+    /// ⌃⌘K keeps working on the same cursor (it closes at the tail too).
+    private func advanceLiveAgentPeek() {
+        guard isLiveAgentPeek, viewModel.status == .closed else { return }
+        let instances = sessionMonitor.instances
+        guard PeekStatusResolver.activeSessions(in: instances).count > 1 else { return }
+        guard let target = PeekStatusResolver.next(in: instances, cursor: livePeekCursor) else {
+            hideLiveAgentPeek()
+            return
+        }
+        showLiveAgentPeek(for: target.session)
+    }
+
     private func hideLiveAgentPeek() {
         livePeekCursor = nil
         activityCoordinator.hidePeek()
@@ -1749,15 +1770,24 @@ struct NotchView: View {
     }
 
     private func completionLabel(for session: SessionState?) -> String {
-        if let summary = session?.conversationInfo.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !summary.isEmpty {
+        if let summary = usablePeekLabel(session?.conversationInfo.summary) {
             return summary
         }
-        if let project = session?.projectName.trimmingCharacters(in: .whitespacesAndNewlines),
-           !project.isEmpty {
+        if let prompt = usablePeekLabel(session?.conversationInfo.firstUserMessage) {
+            return prompt
+        }
+        if let project = usablePeekLabel(session?.projectName) {
             return project
         }
         return "Finished"
+    }
+
+    /// Trim and reject empty strings plus "/" — an unresolved project cwd
+    /// would otherwise render as a bare slash in the completion peek.
+    private func usablePeekLabel(_ raw: String?) -> String? {
+        guard let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty, text != "/" else { return nil }
+        return text
     }
 
     /// Auto-peek the new track when the music card is hidden (e.g. an agent
