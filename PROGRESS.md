@@ -1,10 +1,11 @@
 # Progress · managed by `progressing` skill
 
-> Last updated: 2026-12-04
+> Last updated: 2026-12-22
 
 > 一条目一行；详情在各自 spec/plan/debug 文件（见 `Detail:`）。手动编辑会破坏格式契约 —— 改完请跑格式闸门。
 
 ## Open
+- [2026-12-22] 完成 peek 被音乐前置条件吞掉 — `showAgentCompletionPeek` 的 `guard showMusicActivity` 要求音乐卡片正盖住 notch，音乐不播（`musicManager.isVisible == false`）或多 agent 仍在跑（`isAnyProcessing`）时完成提示完全不出现，只剩头部对勾，且该路径无日志。根因在 NotchView:1792 + showMusicActivity:394。Done when: 音乐关闭/多 agent 场景每次完成都有 peek（或明确拍板保留现状并写进 peek spec）
 - [2026-09-30] chat 历史回填决策 — 重启丢历史 + sessionStart 断档根因已确认。Done when: 用户拍板 A 不修（关闭本条）或 B 立项。Detail: docs/debug/2026-09-30-app-restart-chat-history-loss.md
 - [2026-09-22] question Phase 1 e2e + pendingQuestionContext 清理 — 全链路未手测，context 在 phase 离开 .waitingForInput 时未清空。Done when: e2e 通过且 context 清空。Detail: docs/specs/2026-09-02-question-tool-notch-prompt-design.md
 - [2026-09-22] permission/question 决策沉淀进 spec — Y/N/A 已进 09-23 spec；auto-expand 与 QuestionPanel NSEvent monitor 仍只在代码/commit。Done when: 07-10 与 09-02 spec 更新对应章节。Detail: docs/specs/2026-07-10-opencode-permission-handling.md
@@ -12,6 +13,9 @@
 - [2026-09-22] yabai 缺失 UX 提示 — fallback 可用但精度低且无提示。Done when: 设置页说明或失败一次性提示落地
 
 ## Verify
+- [2026-12-07] WorkBuddy hook 接入（第 7 个 provider）— `~/.workbuddy/settings.json` 顶层 hooks（Claude schema，无 matcher），bridge 注入 `origin: "workbuddy"` 区分 Claude/Cursor；7 事件适配（PostToolUseFailure → stop status=error）、ChatItem 流、teal 图标（#0FB99B）、通用 external-agent 底栏；installer 保留用户 sync-agents-skills.sh 且幂等；342 测试全绿（新增 WorkBuddyAdapterTests 14 项）。Awaiting: 真机验证 WorkBuddy hooks 实际触发（另：hooks 是否在沙箱内执行未确证）与工具流/Stop/通知/ChatView。Detail: Nook/Services/Hooks/WorkBuddyHookInstaller.swift
+- [2026-12-04] Trae hook 接入 — provider/icon/installer（CN+intl、matcher 用正则 `.*`）/6 事件适配/ChatView 仅「Open Trae」；328 测试全绿（新增 TraeAdapterTests 9 项）。Awaiting: Trae Settings > Hooks 启用（默认「沙箱运行」实测可连 /tmp/nook.sock，无需切本地自动运行），真机验证工具流/Stop/通知/ChatView。Detail: Nook/Services/Hooks/TraeHookInstaller.swift
+- [2026-12-03] peek agent live 状态 + 多 Agent 轮换 — commit 89ca921/c140b59/f3f4ff2，构建通过、Resolver 16 单测全绿；opencode 会话标题已采集，live peek 改 3s 自动收回、文案用会话名。Awaiting: 真机手测（单/多 Agent 轮换、标题显示、3s 收回、live 期间切歌/完成不弹、面板打开不残留）。Detail: docs/specs/2026-12-01-peek-agent-live-status.md
 - [2026-12-03] Peek 多 Agent 轮换 — 89ca921/c140b59/f3f4ff2；构建和 16 项 Resolver 测试通过。已采集 OpenCode 会话标题，速览显示会话名，3s 收回。Awaiting: 真机验证单/多 Agent 轮换、标题、3s 收回、切歌/完成不打断、面板打开不残留。Detail: docs/specs/2026-12-01-peek-agent-live-status.md
 - [2026-09-30] session list ⌃R 单一 pending 直达 — 已随 PR #19 上送（95 测试全绿，双 review 通过）。Awaiting: Task 5 手测 6 项
 - [2026-09-24] session list Y/N/A shortcuts — N 已确认可响应。Awaiting: Esc 不关 notch、2+ pending 高亮、通知不抢焦点

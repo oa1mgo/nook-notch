@@ -1,6 +1,6 @@
 # Peek 通知：连体条 + Agent 实时状态 — 设计
 
-> 状态：draft v4（review-1/2/3 的结论已全部吸收；终审前最后一轮：N1 next 语义、§1 与 §4.6 一致性、完成 peek 会话信息）
+> 状态：draft v5（2026-12-07 补：多 Agent 自动轮播、未解析 cwd 的 `/` 修复）
 > 关联代码：`Nook/Core/NotchActivityCoordinator.swift`、`Nook/UI/Views/NotchView.swift`（peek 段）、`Nook/UI/Components/PanelAnimationContract.swift`
 > 前置实现：⌃⌘K peek + 连体布局 + 音乐进度条（已合入 main 的 wip commit，本 spec 把它作为基线）
 
@@ -105,8 +105,17 @@ tool 动词映射（未命中回退 `Running <name>`，name 截断到 **12** 字
 - **opencode 标题采集**：opencode 的 `session.created` / `session.updated` 的 `info.title` 才是会话名，之前没有落库，导致退化显示 cwd 目录名（如 `agent-ex`）。新增 `OpencodeSessionEvent.sessionTitle` → `SessionEvent.opencodeSessionTitle` → `SessionStore.processOpencodeSessionTitle`，写入 `conversationInfo.summary`（opencode 其他更新路径都保留 summary，不会被覆盖）。
 - 与完成 peek 的 `completionLabel`（summary → projectName → `Finished`）保持一致，⌃⌘K 轮换时不同会话可区分。
 - 文案颜色：2026-12-03 由 `white.opacity(0.85)` 调暗为 `white.opacity(0.65)`，与 `+N`（0.45）形成层级。
-- 自动收回：live peek 改为 `duration: 3.0, persistent: false`，3s 后由 `schedulePeekHide()` 收回；live 判定改用 `livePeekCursor != nil`（见 §4.3）。
+- 自动收回：live peek 改为 `duration: 3.0, persistent: false`，3s 后由 `schedulePeekHide()` 收回；live 判定改用 `livePeekCursor != nil`（见 §4.3）。多 Agent 时由轮播先一步接管（§4.2）。
 - 代价：有会话名时不再展示 `Thinking…` / `Editing file` 等过程态；approval 仍然单独保留。
+
+**2026-12-07 调整：未解析 cwd 不得渲染成 `/`**
+
+- 现象：完成 peek 只显示一个 `/`（WorkBuddy 会话）。根因链：`SessionStart(source=resume)` 的 payload **没有 cwd** → 解析时兜底到 `FileManager.default.currentDirectoryPath`，而 Nook 由 `open` 启动、进程 cwd 就是 `/` → `projectName = URL(fileURLWithPath: "/").lastPathComponent` = `/`；reducer 只在 `cwd.isEmpty` 时更新，`/` 永远修不回来。
+- 修复（三处 + 回归测试）：
+  1. `TraeHookEnvelope` / `WorkBuddyHookEnvelope` 的 `cwd` 缺失时返回 `""`，**不再**用进程 cwd 兜底；
+  2. 两个 reducer 把 `"/"` 视同未解析（`cwd.isEmpty || cwd == "/"`），后续带 cwd 的事件可修正并重算 `projectName`；创建会话时不从 `/` 生成项目名；
+  3. `liveLabel` / `completionLabel` 都拒绝空串与 `"/"`，`completionLabel` 补上 `firstUserMessage` 兜底（与 live 一致），全空返回 `Finished`。
+- 测试：`WorkBuddyAdapterTests.testReducerReplacesUnresolvedCwdAndSlashProjectName`。
 
 ### 4.2 多 Agent 策略：最新活动优先 + ⌃⌘K 轮换
 
@@ -133,9 +142,15 @@ tool 动词映射（未命中回退 `Running <name>`，name 截断到 **12** 字
 - 主图标 `AgentIcon(provider:size:12,color:.white)`
 - `activeCount > 1` 时图标右侧 9pt `.white.opacity(0.45)` 显示 `+\(activeCount - 1)`
 - 文案 11pt medium，**尾截断**；`+N` 与图标固定宽度、永不截断（宽度预算：`closedContentWidth` 185-230pt，去掉 padding/图标/+N 后文案约 128-170pt）
-- 不做 2s 自动轮播（文案跟随 header 轮播会读不完，属刻意差异）
+- 多 Agent 时每 2s 自动轮播，轮完一圈后自动收回（2026-12-07，见下方决策）
 
-**2026-12-03 决策：先手动轮换，观察效果**（见 §4.3 的 3s 自动收回）。当前 live peek 只展示 `livePeekCursor` 指向的会话，由 ⌃⌘K 手动切下一个；不做自动轮换，避免与 3s 收回窗口冲突（窗口内最多切 1 次，收益低）。若手测后决定加自动轮换，按以下方案落地：多活跃 Agent 时每 2s 切下一个（与 header 图标轮播同节奏），全部轮完一遍后自动收回，总时长 = 活跃数 × 2s；仅 1 个活跃时保持 3s 收回。实现上在 view 层复用 `PeekStatusResolver.next(in:cursor:)` 的定时驱动即可，不改 Resolver。
+**2026-12-07 决策：已改为自动轮播**（替代 2026-12-03 的「先手动观察」）。实现位于 `NotchView`，不改 Resolver / Coordinator API：
+
+- 新增 `peekRotationTimer`（`Timer.publish(every: 2.0, on: .main, in: .common)`），与 header `carouselTimer` 同节奏，由 `.onReceive` 驱动 `advanceLiveAgentPeek()`。
+- 前置条件：`isLiveAgentPeek && viewModel.status == .closed` 且 `PeekStatusResolver.activeSessions(in:).count > 1`；**单活跃会话不轮播**，保持原 3s 自动收回。
+- 每个 tick 调 `PeekStatusResolver.next(in:cursor:)`：有下一个 → `showLiveAgentPeek`（重置 3s 兜底计时，每个会话净显示 2s）；队尾返回 nil → `hideLiveAgentPeek()` 关闭。
+- 不回绕，与手动 ⌃⌘K 语义一致（§4.5）；两者共用 `livePeekCursor`，手动切换会改变后续自动轮播的起点。
+- 说明：3s `duration` 仍作为兜底保留，正常情况下 2s 轮播先触发。
 
 **不新增 `peerProviders` / `Target.icons`**：header 的 2 图标重叠栈只属于 header（NotchView.swift:799-815），peek 不复用；「+N」的计数由视图用同一活跃谓词对 `instances` 计数即可。
 
@@ -143,7 +158,8 @@ tool 动词映射（未命中回退 `Running <name>`，name 截断到 **12** 字
 
 | 触发 | 类型 | 停留 | 说明 |
 |---|---|---|---|
-| ⌃⌘K 唤出（有活跃 Agent） | agent live | **3s 自动收回**（2026-12-03 调整） | 用 `duration: 3.0, persistent: false`；期间再按 ⌃⌘K 轮换会重置计时 |
+| ⌃⌘K 唤出（有活跃 Agent） | agent live | 单 Agent：**3s 自动收回**；多 Agent：每 2s 轮播一个，轮完自动收回（2026-12-07） | 用 `duration: 3.0, persistent: false`，3s 仅作兜底；轮播每次重置该计时 |
+| 多 Agent 自动轮播（2s tick） | — | 逐个显示，队尾关闭并清 cursor | 仅 `isLiveAgentPeek && 面板关闭 && activeSessions.count > 1` 时生效 |
 | ⌃⌘K 再次按下（live 可见） | — | `next(...)` 切到下一个；**在最后一个之后再按 = 关闭并清 cursor** | 1 个 Agent 时按 2 次关闭，与现状一致 |
 | 全部会话离开活跃集合 | — | 立即隐藏 + 清 cursor | |
 | 切歌且音乐卡片被隐藏 | music | 按其 `duration`（3s） | 沿用现状 |
@@ -205,7 +221,7 @@ func updateLiveAgentPeek(message: String, provider: SessionProvider?)
 **完成 peek（方案 A）**
 
 - `showAgentCompletionPeek(for:session:)` 直接调 `showPeek(type: .agentStatus, message: <会话标识>, icon: "checkmark.circle.fill", duration: 3, provider:)`
-  - 文案不再重复 provider 名（左侧 `AgentIcon` 已表明是哪个 Agent），改为会话标识：`conversationInfo.summary` → `projectName` → `"Finished"`（review-3 后按用户要求补入）
+  - 文案不再重复 provider 名（左侧 `AgentIcon` 已表明是哪个 Agent），改为会话标识：`conversationInfo.summary` → `firstUserMessage` → `projectName` → `"Finished"`（review-3 后按用户要求补入；2026-12-07 与 live 对齐并拒绝空串 / `/`）
   - 两个调用点都传会话：`newlyCompletedSessions`（有完整 `SessionState`）与 `handleCompletionNotification`（按 `notification.sessionId` 从 `sessionMonitor.instances` 查，查不到传 nil → `"Finished"`）
 - `peekStatusRow`：左 `AgentIcon` → 中间文案 → `Spacer(minLength: 4)` → 右侧绿色 `checkmark.circle.fill`（`TerminalColors.green`，与闭态 ready 指示同色）
 - 判定不新增字段：`peek.provider != nil && peek.icon == "checkmark.circle.fill"`；无 provider 的 fallback（`Agent ready`）仍把 icon 画在左侧，不受影响
@@ -234,7 +250,7 @@ func updateLiveAgentPeek(message: String, provider: SessionProvider?)
 **手动验证**
 
 1. 单 Agent 在跑：⌃⌘K → 显示会话名（拿不到时回退 `firstUserMessage` / 目录名）；**3s 后自动收回**（2026-12-03 调整，不再常驻）。
-2. 两个 Agent：首次显示最近活动者 + `+1`；再按切到另一个；再按关闭；关闭后立刻再按，重新从最近活动者开始。
+2. 两个 Agent：首次显示最近活动者 + `+1`；**2s 后自动切到另一个，再 2s 后自动关闭**（2026-12-07）；期间按 ⌃⌘K 可提前切下一个，队尾按下则关闭；关闭后立刻再按，重新从最近活动者开始。
 3. 全部 Agent 停止：live peek 立即消失。
 4. live peek 可见时切歌 / 其他 Agent 完成：**不弹临时 peek**（被抑制）；被展示的 Agent 完成后自动切到仍活跃的会话，全部结束则隐藏。
 5. 面板打开：peek 消失；关闭面板后不残留；cursor 已清（再按从最近活动者开始）。
@@ -259,7 +275,7 @@ func updateLiveAgentPeek(message: String, provider: SessionProvider?)
 |---|---|
 | `Nook/Core/PeekStatusResolver.swift` | 新增：`describe` + `activeSessions` + `current` / `next` + `Target`（全 internal） |
 | `Nook/Core/NotchActivityCoordinator.swift` | 新增 `updateLiveAgentPeek(message:provider:)`；`PeekNotification` **不改字段** |
-| `Nook/UI/Views/NotchView.swift` | agent 行 `+N` 渲染；`isLiveAgentPeek` 判定与临时 peek 抑制；扩展 265 的 `onChange(instances)`；⌃⌘K 轮换与 cursor；打开面板时清理 |
+| `Nook/UI/Views/NotchView.swift` | agent 行 `+N` 渲染；`isLiveAgentPeek` 判定与临时 peek 抑制；`peekRotationTimer` + `advanceLiveAgentPeek()`（多 Agent 2s 轮播）；扩展 265 的 `onChange(instances)`；⌃⌘K 轮换与 cursor；打开面板时清理 |
 | `NookTests/PeekStatusResolverTests.swift` | 新增单测 |
 
 ## 8. 隐私权衡（刻意保留）
