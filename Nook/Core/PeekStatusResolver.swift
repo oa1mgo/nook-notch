@@ -44,15 +44,15 @@ enum PeekStatusResolver {
             return "Waiting for approval"
         }
         if let summary = session.conversationInfo.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !summary.isEmpty {
+           !summary.isEmpty, summary != "/" {
             return summary
         }
         if let firstPrompt = session.conversationInfo.firstUserMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !firstPrompt.isEmpty {
+           !firstPrompt.isEmpty, firstPrompt != "/" {
             return firstPrompt
         }
         let project = session.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !project.isEmpty {
+        if !project.isEmpty, project != "/" {
             return project
         }
         return describe(session)
