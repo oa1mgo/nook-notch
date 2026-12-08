@@ -91,12 +91,14 @@ struct NotchView: View {
             case .opencode: return .opencode
             case .cursor: return .cursor
             case .antigravity: return .antigravity
+            case .trae: return .trae
+            case .workbuddy: return .workbuddy
             }
         }
     }
 
     /// All currently processing providers, in priority order
-    /// (claude > codex > opencode > cursor > antigravity). Empty if no agent is
+    /// (claude > codex > opencode > cursor > antigravity > trae > workbuddy). Empty if no agent is
     /// processing. Used by the closed-state header to render a
     /// stacked "peek" of icons — see `headerRow` below.
     private var activeProcessingProviders: [SessionProvider] {
@@ -115,6 +117,12 @@ struct NotchView: View {
         }
         if sessionMonitor.instances.contains(where: { $0.provider == .antigravity && ($0.phase == .processing || $0.phase == .compacting) }) {
             providers.append(.antigravity)
+        }
+        if sessionMonitor.instances.contains(where: { $0.provider == .trae && ($0.phase == .processing || $0.phase == .compacting) }) {
+            providers.append(.trae)
+        }
+        if sessionMonitor.instances.contains(where: { $0.provider == .workbuddy && ($0.phase == .processing || $0.phase == .compacting) }) {
+            providers.append(.workbuddy)
         }
         return providers
     }
@@ -153,6 +161,12 @@ struct NotchView: View {
         }
         if sessionMonitor.instances.contains(where: { $0.provider == .antigravity && ($0.phase.isWaitingForApproval || $0.phase.isWaitingForTerminalApproval) }) {
             return .antigravity
+        }
+        if sessionMonitor.instances.contains(where: { $0.provider == .trae && ($0.phase.isWaitingForApproval || $0.phase.isWaitingForTerminalApproval) }) {
+            return .trae
+        }
+        if sessionMonitor.instances.contains(where: { $0.provider == .workbuddy && ($0.phase.isWaitingForApproval || $0.phase.isWaitingForTerminalApproval) }) {
+            return .workbuddy
         }
         return nil
     }
@@ -197,7 +211,7 @@ struct NotchView: View {
 
         if activityCoordinator.expandingActivity.show {
             switch activityCoordinator.expandingActivity.type {
-            case .claude, .codex, .opencode, .cursor, .antigravity:
+            case .claude, .codex, .opencode, .cursor, .antigravity, .trae, .workbuddy:
                 return baseExpansion + permissionIndicatorWidth
             case .none:
                 break
@@ -328,7 +342,7 @@ struct NotchView: View {
         guard activityCoordinator.expandingActivity.show else { return false }
 
         switch activityCoordinator.expandingActivity.type {
-        case .claude, .codex, .opencode, .cursor, .antigravity:
+        case .claude, .codex, .opencode, .cursor, .antigravity, .trae, .workbuddy:
             return true
         case .none:
             return false
@@ -363,6 +377,10 @@ struct NotchView: View {
             return .cursor
         case .antigravity:
             return .antigravity
+        case .trae:
+            return .trae
+        case .workbuddy:
+            return .workbuddy
         case .claude, .none:
             return .claude
         }
@@ -384,6 +402,10 @@ struct NotchView: View {
             return .cursor
         case .antigravity:
             return .antigravity
+        case .trae:
+            return .trae
+        case .workbuddy:
+            return .workbuddy
         }
     }
 
@@ -888,6 +910,8 @@ struct NotchView: View {
                                 case .opencode: return .opencode
                                 case .cursor: return .cursor
                                 case .antigravity: return .antigravity
+                                case .trae: return .trae
+                                case .workbuddy: return .workbuddy
                                 case .claude, .none: return .claude
                                 }
                             }()
@@ -1283,7 +1307,7 @@ struct NotchView: View {
         // Track synthetic completion notifications for providers that keep a
         // short completed marker in the active session list.
         let completionMarkerSessions = instances.filter {
-            ($0.provider == .cursor || $0.provider == .antigravity) && $0.completionNotificationAt != nil
+            ($0.provider == .cursor || $0.provider == .antigravity || $0.provider == .trae || $0.provider == .workbuddy) && $0.completionNotificationAt != nil
         }
         var currentCompletionMarkers: [String: Date] = [:]
         var newCompletionSessions: [SessionState] = []

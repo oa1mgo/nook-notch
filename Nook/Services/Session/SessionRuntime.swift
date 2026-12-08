@@ -141,6 +141,18 @@ final class SessionRuntime {
                     ? [] : [.realtimeChatItemBatch(batch.chatItemUpdates)]
                 events.append(contentsOf: batch.passthroughEvents.map(Self.sessionEvent(from:)))
                 ingress.enqueue(events, generation: generation)
+            },
+            onTraeBatch: { batch in
+                var events: [SessionEvent] = batch.chatItemUpdates.isEmpty
+                    ? [] : [.realtimeChatItemBatch(batch.chatItemUpdates)]
+                events.append(contentsOf: batch.passthroughEvents.map(Self.sessionEvent(from:)))
+                ingress.enqueue(events, generation: generation)
+            },
+            onWorkBuddyBatch: { batch in
+                var events: [SessionEvent] = batch.chatItemUpdates.isEmpty
+                    ? [] : [.realtimeChatItemBatch(batch.chatItemUpdates)]
+                events.append(contentsOf: batch.passthroughEvents.map(Self.sessionEvent(from:)))
+                ingress.enqueue(events, generation: generation)
             }
         )
     }
@@ -205,6 +217,32 @@ final class SessionRuntime {
             return .antigravityWaitingForInput(sessionId: sessionId, cwd: cwd)
         case .stop(let sessionId, let cwd, let terminationReason, let error):
             return .antigravityStopped(sessionId: sessionId, cwd: cwd, terminationReason: terminationReason, error: error)
+        }
+    }
+
+    private nonisolated static func sessionEvent(from event: TraeSessionEvent) -> SessionEvent {
+        switch event {
+        case .sessionStart(let sessionId, let cwd):
+            return .traeSessionStarted(sessionId: sessionId, cwd: cwd)
+        case .processingStarted(let sessionId, let cwd):
+            return .traeProcessingStarted(sessionId: sessionId, cwd: cwd)
+        case .waitingForInput(let sessionId, let cwd):
+            return .traeWaitingForInput(sessionId: sessionId, cwd: cwd)
+        case .stop(let sessionId, let cwd, let status):
+            return .traeStopped(sessionId: sessionId, cwd: cwd, status: status)
+        }
+    }
+
+    private nonisolated static func sessionEvent(from event: WorkBuddySessionEvent) -> SessionEvent {
+        switch event {
+        case .sessionStart(let sessionId, let cwd):
+            return .workbuddySessionStarted(sessionId: sessionId, cwd: cwd)
+        case .processingStarted(let sessionId, let cwd):
+            return .workbuddyProcessingStarted(sessionId: sessionId, cwd: cwd)
+        case .waitingForInput(let sessionId, let cwd):
+            return .workbuddyWaitingForInput(sessionId: sessionId, cwd: cwd)
+        case .stop(let sessionId, let cwd, let status):
+            return .workbuddyStopped(sessionId: sessionId, cwd: cwd, status: status)
         }
     }
 

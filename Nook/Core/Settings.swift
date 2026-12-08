@@ -99,6 +99,8 @@ enum AppSettings {
         nonisolated static let opencodeHooksEnabled = "opencodeHooksEnabled"
         nonisolated static let cursorHooksEnabled = "cursorHooksEnabled"
         nonisolated static let antigravityHooksEnabled = "antigravityHooksEnabled"
+        nonisolated static let traeHooksEnabled = "traeHooksEnabled"
+        nonisolated static let workBuddyHooksEnabled = "workBuddyHooksEnabled"
         nonisolated static let debugLogEnabled = "debugLogEnabled"
     }
 
@@ -120,6 +122,8 @@ enum AppSettings {
             Keys.opencodeHooksEnabled: false,
             Keys.cursorHooksEnabled: true,
             Keys.antigravityHooksEnabled: true,
+            Keys.traeHooksEnabled: true,
+            Keys.workBuddyHooksEnabled: true,
             Keys.debugLogEnabled: false,
         ])
     }
@@ -386,6 +390,16 @@ enum AppSettings {
     nonisolated static var antigravityHooksEnabled: Bool {
         get { defaults.bool(forKey: Keys.antigravityHooksEnabled) }
         set { defaults.set(newValue, forKey: Keys.antigravityHooksEnabled) }
+    }
+
+    nonisolated static var traeHooksEnabled: Bool {
+        get { defaults.bool(forKey: Keys.traeHooksEnabled) }
+        set { defaults.set(newValue, forKey: Keys.traeHooksEnabled) }
+    }
+
+    nonisolated static var workBuddyHooksEnabled: Bool {
+        get { defaults.bool(forKey: Keys.workBuddyHooksEnabled) }
+        set { defaults.set(newValue, forKey: Keys.workBuddyHooksEnabled) }
     }
 
     /// When true, internal log output is mirrored to

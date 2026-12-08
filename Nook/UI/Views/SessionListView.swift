@@ -561,11 +561,17 @@ struct InstanceRow: View {
         case .codex:
             return Color(red: 0.80, green: 0.90, blue: 0.98)
         case .opencode:
-            return Color(red: 0.72, green: 0.95, blue: 0.72)
+            // Derived from the shared provider tint so the badge can never
+            // drift from the icon/spinner color again.
+            return SessionLoadingStyle.tint(for: .opencode)
         case .cursor:
             return Color(red: 0.86, green: 0.86, blue: 0.84)
         case .antigravity:
             return Color(red: 0.84, green: 0.78, blue: 1.0)
+        case .trae:
+            return SessionLoadingStyle.tint(for: .trae)
+        case .workbuddy:
+            return SessionLoadingStyle.tint(for: .workbuddy)
         }
     }
 
@@ -576,11 +582,15 @@ struct InstanceRow: View {
         case .codex:
             return Color(red: 0.50, green: 0.60, blue: 0.66).opacity(0.40)
         case .opencode:
-            return Color(red: 0.40, green: 0.80, blue: 0.40).opacity(0.28)
+            return SessionLoadingStyle.tint(for: .opencode).opacity(0.20)
         case .cursor:
             return Color(red: 0.12, green: 0.12, blue: 0.12).opacity(0.42)
         case .antigravity:
             return Color(red: 0.62, green: 0.48, blue: 0.98).opacity(0.28)
+        case .trae:
+            return SessionLoadingStyle.tint(for: .trae).opacity(0.26)
+        case .workbuddy:
+            return SessionLoadingStyle.tint(for: .workbuddy).opacity(0.26)
         }
     }
 

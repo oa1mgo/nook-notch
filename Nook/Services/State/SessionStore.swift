@@ -334,6 +334,30 @@ actor SessionStore {
         case .antigravityStopped(let sessionId, let cwd, let terminationReason, let error):
             processAntigravityStop(sessionId: sessionId, cwd: cwd, terminationReason: terminationReason, error: error)
 
+        case .traeSessionStarted(let sessionId, let cwd):
+            processTraeSessionStart(sessionId: sessionId, cwd: cwd)
+
+        case .traeProcessingStarted(let sessionId, let cwd):
+            processTraeProcessingStarted(sessionId: sessionId, cwd: cwd)
+
+        case .traeWaitingForInput(let sessionId, let cwd):
+            processTraeWaitingForInput(sessionId: sessionId, cwd: cwd)
+
+        case .traeStopped(let sessionId, let cwd, let status):
+            processTraeStop(sessionId: sessionId, cwd: cwd, status: status)
+
+        case .workbuddySessionStarted(let sessionId, let cwd):
+            processWorkBuddySessionStart(sessionId: sessionId, cwd: cwd)
+
+        case .workbuddyProcessingStarted(let sessionId, let cwd):
+            processWorkBuddyProcessingStarted(sessionId: sessionId, cwd: cwd)
+
+        case .workbuddyWaitingForInput(let sessionId, let cwd):
+            processWorkBuddyWaitingForInput(sessionId: sessionId, cwd: cwd)
+
+        case .workbuddyStopped(let sessionId, let cwd, let status):
+            processWorkBuddyStop(sessionId: sessionId, cwd: cwd, status: status)
+
         case .chatItemUpdate(let update):
             applyChatItemUpdateIfRegistered(update)
             publishState()
@@ -1594,6 +1618,118 @@ actor SessionStore {
         }
     }
 
+    // MARK: - Trae Lifecycle Processing
+
+    private func processTraeSessionStart(sessionId: String, cwd: String) {
+        applyTraeLifecycle(sessionId: sessionId, event: .sessionStart(cwd: cwd))
+    }
+
+    private func processTraeProcessingStarted(sessionId: String, cwd: String) {
+        applyTraeLifecycle(sessionId: sessionId, event: .processingStarted(cwd: cwd))
+    }
+
+    private func processTraeWaitingForInput(sessionId: String, cwd: String) {
+        applyTraeLifecycle(sessionId: sessionId, event: .waitingForInput(cwd: cwd))
+    }
+
+    private func processTraeStop(sessionId: String, cwd: String, status: String?) {
+        applyTraeLifecycle(sessionId: sessionId, event: .stop(cwd: cwd, status: status))
+    }
+
+    private func applyTraeLifecycle(
+        sessionId: String,
+        event: TraeSessionStateReducer.Event
+    ) {
+        if let existingSession = sessions[sessionId],
+           existingSession.provider != .trae {
+            writeDebugLogAsync("[trae-lifecycle] ignored provider-mismatch session=\(sessionId) existingProvider=\(existingSession.provider.rawValue)")
+            return
+        }
+
+        let wasMissing = sessions[sessionId] == nil
+        if wasMissing {
+            switch event {
+            case .sessionStart(let cwd), .processingStarted(let cwd),
+                 .waitingForInput(let cwd), .stop(let cwd, _):
+                _ = registerNewSession(SessionState(sessionId: sessionId, provider: .trae, cwd: cwd))
+            }
+        }
+
+        let result = TraeSessionStateReducer.reduce(
+            existingSession: sessions[sessionId],
+            sessionId: sessionId,
+            event: event
+        )
+
+        if let session = result.session {
+            sessions[sessionId] = session
+        }
+
+        if let debugMessage = result.debugMessage {
+            writeDebugLogAsync(debugMessage)
+        }
+
+        if wasMissing && result.session != nil {
+            mixpanel?.track(event: "Session Started", properties: ["provider": "trae"])
+        }
+    }
+
+    // MARK: - WorkBuddy Lifecycle Processing
+
+    private func processWorkBuddySessionStart(sessionId: String, cwd: String) {
+        applyWorkBuddyLifecycle(sessionId: sessionId, event: .sessionStart(cwd: cwd))
+    }
+
+    private func processWorkBuddyProcessingStarted(sessionId: String, cwd: String) {
+        applyWorkBuddyLifecycle(sessionId: sessionId, event: .processingStarted(cwd: cwd))
+    }
+
+    private func processWorkBuddyWaitingForInput(sessionId: String, cwd: String) {
+        applyWorkBuddyLifecycle(sessionId: sessionId, event: .waitingForInput(cwd: cwd))
+    }
+
+    private func processWorkBuddyStop(sessionId: String, cwd: String, status: String?) {
+        applyWorkBuddyLifecycle(sessionId: sessionId, event: .stop(cwd: cwd, status: status))
+    }
+
+    private func applyWorkBuddyLifecycle(
+        sessionId: String,
+        event: WorkBuddySessionStateReducer.Event
+    ) {
+        if let existingSession = sessions[sessionId],
+           existingSession.provider != .workbuddy {
+            writeDebugLogAsync("[workbuddy-lifecycle] ignored provider-mismatch session=\(sessionId) existingProvider=\(existingSession.provider.rawValue)")
+            return
+        }
+
+        let wasMissing = sessions[sessionId] == nil
+        if wasMissing {
+            switch event {
+            case .sessionStart(let cwd), .processingStarted(let cwd),
+                 .waitingForInput(let cwd), .stop(let cwd, _):
+                _ = registerNewSession(SessionState(sessionId: sessionId, provider: .workbuddy, cwd: cwd))
+            }
+        }
+
+        let result = WorkBuddySessionStateReducer.reduce(
+            existingSession: sessions[sessionId],
+            sessionId: sessionId,
+            event: event
+        )
+
+        if let session = result.session {
+            sessions[sessionId] = session
+        }
+
+        if let debugMessage = result.debugMessage {
+            writeDebugLogAsync(debugMessage)
+        }
+
+        if wasMissing && result.session != nil {
+            mixpanel?.track(event: "Session Started", properties: ["provider": "workbuddy"])
+        }
+    }
+
     private nonisolated func writeDebugLogAsync(_ message: String) {
         Task { @MainActor in
             DebugLog.shared.write(message)
@@ -1978,7 +2114,39 @@ actor SessionStore {
             return exactMatch
         }
 
+        // Desktop-hosted Codex (e.g. ChatGPT.app launches
+        // `CodexCLI.app/Contents/MacOS/codex`) runs with cwd "/", so the
+        // workspace comparison above can never match. Fall back to a codex
+        // process living inside a desktop agent bundle. CLI sessions are
+        // excluded because their ancestors are terminals/IDEs.
+        if let desktopMatch = candidates
+            .filter({ isInsideDesktopAgentBundle(pid: $0.pid, tree: tree) })
+            .max(by: { $0.pid < $1.pid }) {
+            return desktopMatch
+        }
+
         return nil
+    }
+
+    /// Whether any ancestor process lives inside a Codex/ChatGPT `.app` bundle.
+    private func isInsideDesktopAgentBundle(pid: Int, tree: [Int: ProcessInfo]) -> Bool {
+        var current = pid
+        var depth = 0
+
+        while current > 1, depth < 20 {
+            guard let info = tree[current] else { return false }
+            let command = info.command.lowercased()
+            if command.hasPrefix("/"), let range = command.range(of: ".app/") {
+                let bundle = String(command[..<range.lowerBound])
+                if bundle.contains("chatgpt") || bundle.contains("codex") {
+                    return true
+                }
+            }
+            current = info.ppid
+            depth += 1
+        }
+
+        return false
     }
 
     private func processToolTracking(event: HookEvent, session: inout SessionState) {
@@ -3046,10 +3214,11 @@ actor SessionStore {
 
     private func shouldRemoveWhenProcessExits(_ session: SessionState) -> Bool {
         switch session.provider {
-        case .codex, .antigravity:
+        case .codex, .antigravity, .trae, .workbuddy:
             // Codex runtime pids are best-effort hints for focusing a live turn.
-            // Antigravity sessions are owned by the Antigravity app/LS and have no
-            // per-session pid; completed sessions remain visible until dismissed.
+            // Antigravity/Trae/WorkBuddy sessions are owned by their desktop apps
+            // and have no per-session pid; completed sessions remain visible
+            // until dismissed.
             return false
         case .claude, .opencode, .cursor:
             return true

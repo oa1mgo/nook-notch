@@ -841,16 +841,20 @@ class NotchViewModel: ObservableObject {
     /// Layout: Back (0), Claude main (1), [Claude picker × 2 if expanded],
     /// [Claude hooks if installed], Codex main, [Codex hooks if installed],
     /// OpenCode main, [OpenCode hooks if installed], Cursor main,
-    /// [Cursor hooks if installed], Debug log.
+    /// [Cursor hooks if installed], Antigravity main,
+    /// [Antigravity hooks if installed], Trae main, [Trae hooks if
+    /// installed], WorkBuddy main, [WorkBuddy hooks if installed], Debug log.
     /// Order follows the visual order of the page.
     var agentsItemCount: Int {
-        var count = 1 + 1 + 1 + 1 + 1 + 1 + 1 // Back + Claude/Codex/OpenCode/Cursor/Antigravity main + Debug log
+        var count = 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 // Back + seven provider mains (Claude/Codex/OpenCode/Cursor/Antigravity/Trae/WorkBuddy) + Debug log
         if agentsClaudeDirPickerExpanded { count += 2 }
         if AgentPathsResolver.isInstalled(.claude)      { count += 1 }
         if AgentPathsResolver.isInstalled(.codex)       { count += 1 }
         if AgentPathsResolver.isInstalled(.opencode)    { count += 1 }
         if AgentPathsResolver.isInstalled(.cursor)      { count += 1 }
         if AgentPathsResolver.isInstalled(.antigravity) { count += 1 }
+        if AgentPathsResolver.isInstalled(.trae)        { count += 1 }
+        if AgentPathsResolver.isInstalled(.workbuddy)   { count += 1 }
         return count
     }
     /// Whether the "Visible Metrics" section is expanded in performance settings.

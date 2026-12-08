@@ -17,6 +17,8 @@ enum NotchActivityType: Equatable {
     case opencode    // OpenCode is processing
     case cursor      // Cursor is processing
     case antigravity // Antigravity is processing
+    case trae        // Trae is processing
+    case workbuddy   // WorkBuddy is processing
     case none
 }
 

@@ -30,6 +30,201 @@ struct AgentIcon: View {
             CursorLogoIcon(size: size, color: color, isAnimating: animate)
         case .antigravity:
             AntigravityLogoIcon(size: size, color: color, isAnimating: animate)
+        case .trae:
+            TraeLogoIcon(size: size, color: color, isAnimating: animate)
+        case .workbuddy:
+            WorkBuddyLogoIcon(size: size, color: color, isAnimating: animate)
+        }
+    }
+}
+
+/// Trae brand mark from lobehub/lobe-icons ("TRAE", 24×24 viewBox,
+/// evenodd fill): a square frame with a stepped bottom-left corner and
+/// two diamond cut-outs. Source: https://lobehub.com/zh/icons/trae
+struct TraeLogoIcon: View {
+    let size: CGFloat
+    let color: Color
+    var isAnimating: Bool = false
+
+    @State private var pulse: Bool = false
+
+    init(size: CGFloat = 16, color: Color = .white, isAnimating: Bool = false) {
+        self.size = size
+        self.color = color
+        self.isAnimating = isAnimating
+    }
+
+    var body: some View {
+        Canvas { context, canvasSize in
+            let edge = min(canvasSize.width, canvasSize.height)
+            let scale = edge / 24
+            let xOffset = (canvasSize.width - edge) / 2
+            let yOffset = (canvasSize.height - edge) / 2
+
+            func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                CGPoint(x: xOffset + x * scale, y: yOffset + y * scale)
+            }
+
+            // Outer frame plus the rectangular hole, filled even-odd so
+            // the interior stays transparent (the notch background shows
+            // through, matching the official monochrome mark).
+            var frame = Path()
+            frame.move(to: point(24, 20.541))
+            frame.addLine(to: point(3.428, 20.541))
+            frame.addLine(to: point(3.428, 17.115))
+            frame.addLine(to: point(0, 17.115))
+            frame.addLine(to: point(0, 3.4))
+            frame.addLine(to: point(24, 3.4))
+            frame.closeSubpath()
+
+            frame.move(to: point(3.428, 17.115))
+            frame.addLine(to: point(20.572, 17.115))
+            frame.addLine(to: point(20.572, 6.827))
+            frame.addLine(to: point(3.428, 6.827))
+            frame.closeSubpath()
+
+            context.fill(frame, with: .color(color), style: FillStyle(eoFill: true))
+
+            // Two diamond "eyes" inside the cut-out.
+            func diamond(centerX: CGFloat, centerY: CGFloat, halfDiagonal: CGFloat) -> Path {
+                var path = Path()
+                path.move(to: point(centerX + halfDiagonal, centerY))
+                path.addLine(to: point(centerX, centerY + halfDiagonal))
+                path.addLine(to: point(centerX - halfDiagonal, centerY))
+                path.addLine(to: point(centerX, centerY - halfDiagonal))
+                path.closeSubpath()
+                return path
+            }
+
+            var diamonds = Path()
+            diamonds.addPath(diamond(centerX: 9.5765, centerY: 11.919, halfDiagonal: 2.4245))
+            diamonds.addPath(diamond(centerX: 16.4335, centerY: 11.918, halfDiagonal: 2.424))
+            context.fill(diamonds, with: .color(color))
+        }
+        .frame(width: size, height: size)
+        .opacity(isAnimating ? (pulse ? 1.0 : 0.75) : 1.0)
+        .onAppear {
+            guard isAnimating else { return }
+            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        }
+        .onChange(of: isAnimating) { _, newValue in
+            if newValue {
+                withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                    pulse = true
+                }
+            } else {
+                pulse = false
+            }
+        }
+    }
+}
+
+/// WorkBuddy (Tencent CodeBuddy desktop) brand mark from lobehub/lobe-icons
+/// (24×24 viewBox, evenodd fill): a stylized chat-bubble body plus two
+/// capsule "eyes". Source: https://lobehub.com/zh/icons/workbuddy
+struct WorkBuddyLogoIcon: View {
+    let size: CGFloat
+    let color: Color
+    var isAnimating: Bool = false
+
+    @State private var pulse: Bool = false
+
+    init(size: CGFloat = 16, color: Color = .white, isAnimating: Bool = false) {
+        self.size = size
+        self.color = color
+        self.isAnimating = isAnimating
+    }
+
+    var body: some View {
+        Canvas { context, canvasSize in
+            let edge = min(canvasSize.width, canvasSize.height)
+            let scale = edge / 24
+            let xOffset = (canvasSize.width - edge) / 2
+            let yOffset = (canvasSize.height - edge) / 2
+
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                CGPoint(x: xOffset + x * scale, y: yOffset + y * scale)
+            }
+
+            var p = Path()
+
+            // Main outline.
+            p.move(to: pt(18.777, 1.647))
+            p.addCurve(to: pt(19.749, 2.157), control1: pt(19.057, 1.627), control2: pt(19.313, 1.761))
+            p.addCurve(to: pt(23.067, 6.609), control1: pt(20.767, 3.083), control2: pt(22.186, 4.985))
+            p.addLine(to: pt(23.407, 7.240))
+            p.addLine(to: pt(23.889, 7.480))
+            p.addLine(to: pt(23.999, 7.540))
+            p.addLine(to: pt(23.999, 11.178))
+            p.addCurve(to: pt(18.679, 9.948), control1: pt(22.600, 9.796), control2: pt(20.542, 9.321))
+            p.addCurve(to: pt(16.599, 11.030), control1: pt(18.188, 10.114), control2: pt(17.658, 10.419))
+            p.addLine(to: pt(10.509, 14.546))
+            p.addCurve(to: pt(8.534, 15.805), control1: pt(9.452, 15.156), control2: pt(8.923, 15.462))
+            p.addCurve(to: pt(7.041, 21.377), control1: pt(6.959, 17.192), control2: pt(6.371, 19.388))
+            p.addCurve(to: pt(8.123, 23.457), control1: pt(7.206, 21.867), control2: pt(7.512, 22.397))
+            p.addLine(to: pt(8.438, 24.000))
+            p.addLine(to: pt(5.178, 24.000))
+            p.addCurve(to: pt(3.239, 23.623), control1: pt(4.493, 24.000), control2: pt(3.838, 23.865))
+            p.addCurve(to: pt(3.708, 21.288), control1: pt(3.070, 22.667), control2: pt(3.230, 21.834))
+            p.addCurve(to: pt(3.838, 20.795), control1: pt(3.866, 21.108), control2: pt(3.872, 21.099))
+            p.addCurve(to: pt(3.781, 19.084), control1: pt(3.778, 20.227), control2: pt(3.759, 19.655))
+            p.addLine(to: pt(3.801, 18.640))
+            p.addLine(to: pt(3.134, 17.460))
+            p.addCurve(to: pt(1.192, 12.900), control1: pt(2.100, 15.622), control2: pt(1.445, 14.078))
+            p.addCurve(to: pt(1.232, 11.754), control1: pt(1.059, 12.253), control2: pt(1.067, 11.966))
+            p.addCurve(to: pt(2.054, 11.420), control1: pt(1.332, 11.626), control2: pt(1.659, 11.493))
+            p.addCurve(to: pt(7.629, 11.830), control1: pt(3.048, 11.245), control2: pt(5.216, 11.403))
+            p.addLine(to: pt(7.879, 11.873))
+            p.addLine(to: pt(8.430, 11.386))
+            p.addCurve(to: pt(11.071, 9.424), control1: pt(9.345, 10.576), control2: pt(9.952, 10.122))
+            p.addCurve(to: pt(15.038, 7.617), control1: pt(12.238, 8.694), control2: pt(13.555, 8.093))
+            p.addLine(to: pt(15.514, 7.465))
+            p.addLine(to: pt(15.775, 6.777))
+            p.addCurve(to: pt(18.355, 1.877), control1: pt(16.712, 4.306), control2: pt(17.671, 2.484))
+            p.closeSubpath()
+
+            // Two capsule "eyes".
+            p.move(to: pt(12.139, 18.200))
+            p.addCurve(to: pt(13.781, 18.640), control1: pt(12.714, 17.869), control2: pt(13.449, 18.066))
+            p.addLine(to: pt(15.077, 20.883))
+            p.addCurve(to: pt(14.610, 22.479), control1: pt(15.373, 21.454), control2: pt(15.167, 22.157))
+            p.addCurve(to: pt(12.994, 22.086), control1: pt(14.053, 22.801), control2: pt(13.341, 22.628))
+            p.addLine(to: pt(11.698, 19.843))
+            p.addCurve(to: pt(11.577, 18.930), control1: pt(11.538, 19.567), control2: pt(11.495, 19.238))
+            p.addCurve(to: pt(12.138, 18.199), control1: pt(11.660, 18.621), control2: pt(11.862, 18.359))
+            p.closeSubpath()
+
+            p.move(to: pt(18.629, 14.452))
+            p.addCurve(to: pt(20.271, 14.892), control1: pt(19.204, 14.121), control2: pt(19.939, 14.318))
+            p.addLine(to: pt(21.566, 17.136))
+            p.addCurve(to: pt(21.584, 18.354), control1: pt(21.792, 17.509), control2: pt(21.799, 17.975))
+            p.addCurve(to: pt(20.529, 18.963), control1: pt(21.369, 18.733), control2: pt(20.965, 18.966))
+            p.addCurve(to: pt(19.483, 18.339), control1: pt(20.093, 18.960), control2: pt(19.693, 18.721))
+            p.addLine(to: pt(18.188, 16.096))
+            p.addCurve(to: pt(18.067, 15.183), control1: pt(18.028, 15.820), control2: pt(17.985, 15.491))
+            p.addCurve(to: pt(18.628, 14.452), control1: pt(18.150, 14.874), control2: pt(18.352, 14.612))
+            p.closeSubpath()
+
+            context.fill(p, with: .color(color), style: FillStyle(eoFill: true))
+        }
+        .frame(width: size, height: size)
+        .opacity(isAnimating ? (pulse ? 1.0 : 0.75) : 1.0)
+        .onAppear {
+            guard isAnimating else { return }
+            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        }
+        .onChange(of: isAnimating) { _, newValue in
+            if newValue {
+                withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                    pulse = true
+                }
+            } else {
+                pulse = false
+            }
         }
     }
 }

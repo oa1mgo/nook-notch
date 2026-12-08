@@ -121,6 +121,8 @@ nonisolated struct HookSocketCallbacks: Sendable {
     var onOpencodeBatch: (@Sendable (OpencodeChatItemAdapter.AdaptResult) -> Void)? = nil
     var onCursorBatch: (@Sendable (CursorChatItemAdapter.Result) -> Void)? = nil
     var onAntigravityBatch: (@Sendable (AntigravityChatItemAdapter.Result) -> Void)? = nil
+    var onTraeBatch: (@Sendable (TraeChatItemAdapter.Result) -> Void)? = nil
+    var onWorkBuddyBatch: (@Sendable (WorkBuddyChatItemAdapter.Result) -> Void)? = nil
 }
 
 /// Callback for permission response failures (socket died)
@@ -140,6 +142,8 @@ class HookSocketServer {
     private var opencodeBatchHandler: (@Sendable (OpencodeChatItemAdapter.AdaptResult) -> Void)?
     private var cursorBatchHandler: (@Sendable (CursorChatItemAdapter.Result) -> Void)?
     private var antigravityBatchHandler: (@Sendable (AntigravityChatItemAdapter.Result) -> Void)?
+    private var traeBatchHandler: (@Sendable (TraeChatItemAdapter.Result) -> Void)?
+    private var workBuddyBatchHandler: (@Sendable (WorkBuddyChatItemAdapter.Result) -> Void)?
     private var permissionFailureHandler: PermissionFailureHandler?
     private let queue = DispatchQueue(label: "com.celestial.Nook.socket", qos: .userInitiated)
 
@@ -176,6 +180,8 @@ class HookSocketServer {
         opencodeBatchHandler = callbacks.onOpencodeBatch
         cursorBatchHandler = callbacks.onCursorBatch
         antigravityBatchHandler = callbacks.onAntigravityBatch
+        traeBatchHandler = callbacks.onTraeBatch
+        workBuddyBatchHandler = callbacks.onWorkBuddyBatch
         permissionFailureHandler = callbacks.onPermissionFailure
 
         unlink(boundSocketPath)
@@ -265,6 +271,8 @@ class HookSocketServer {
         opencodeBatchHandler = nil
         cursorBatchHandler = nil
         antigravityBatchHandler = nil
+        traeBatchHandler = nil
+        workBuddyBatchHandler = nil
 
         permissionsLock.lock()
         for (_, pending) in pendingPermissions {
@@ -505,6 +513,28 @@ class HookSocketServer {
             close(clientSocket)
             logger.debug("Antigravity event skipped by adapter: event=\(eventName)")
 
+        case .traeChatItems(let batch):
+            close(clientSocket)
+            for event in batch.passthroughEvents {
+                socketLog("Received Trae passthrough: \(String(describing: event))")
+            }
+            traeBatchHandler?(batch)
+
+        case .traeSkipped(let eventName):
+            close(clientSocket)
+            logger.debug("Trae event skipped by adapter: event=\(eventName)")
+
+        case .workBuddyChatItems(let batch):
+            close(clientSocket)
+            for event in batch.passthroughEvents {
+                socketLog("Received WorkBuddy passthrough: \(String(describing: event))")
+            }
+            workBuddyBatchHandler?(batch)
+
+        case .workBuddySkipped(let eventName):
+            close(clientSocket)
+            logger.debug("WorkBuddy event skipped by adapter: event=\(eventName)")
+
         case .unknown:
             let raw = String(data: data, encoding: .utf8) ?? "?"
             socketLog("Failed to parse event (raw=\(raw))")
@@ -521,6 +551,10 @@ class HookSocketServer {
         case cursorSkipped(eventName: String)
         case antigravityChatItems(AntigravityChatItemAdapter.Result)
         case antigravitySkipped(eventName: String)
+        case traeChatItems(TraeChatItemAdapter.Result)
+        case traeSkipped(eventName: String)
+        case workBuddyChatItems(WorkBuddyChatItemAdapter.Result)
+        case workBuddySkipped(eventName: String)
         case unsupportedCodex(eventName: String)
         case unknown
     }
@@ -536,6 +570,27 @@ class HookSocketServer {
                 return .antigravityChatItems(result)
             }
             return .antigravitySkipped(eventName: antigravityEnvelope.hookEventName)
+        }
+
+        if let traeEnvelope = try? JSONDecoder().decode(TraeHookEnvelope.self, from: data),
+           traeEnvelope.isTraePayload {
+            let result = TraeChatItemAdapter.shared.adaptAndConvert(traeEnvelope)
+            if !result.chatItemUpdates.isEmpty || !result.passthroughEvents.isEmpty {
+                return .traeChatItems(result)
+            }
+            return .traeSkipped(eventName: traeEnvelope.hookEventName)
+        }
+
+        // WorkBuddy is Claude-compatible, so it must be checked by its bridge
+        // origin before the broad Claude decoder below. Placed after Trae and
+        // before Cursor per the provider decode-order contract.
+        if let workBuddyEnvelope = try? JSONDecoder().decode(WorkBuddyHookEnvelope.self, from: data),
+           workBuddyEnvelope.isWorkBuddyPayload {
+            let result = WorkBuddyChatItemAdapter.shared.adaptAndConvert(workBuddyEnvelope)
+            if !result.chatItemUpdates.isEmpty || !result.passthroughEvents.isEmpty {
+                return .workBuddyChatItems(result)
+            }
+            return .workBuddySkipped(eventName: workBuddyEnvelope.hookEventName)
         }
 
         if let cursorEnvelope = try? JSONDecoder().decode(CursorHookEnvelope.self, from: data),

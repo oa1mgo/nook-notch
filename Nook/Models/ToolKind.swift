@@ -53,12 +53,12 @@ enum ToolKind: Sendable, Equatable {
     static func classify(_ name: String?) -> ToolKind {
         guard let n = name?.lowercased(), !n.isEmpty else { return .unknown }
         switch n {
-        case "bash", "run_command": return .bash
+        case "bash", "run_command", "runcommand": return .bash
         case "read", "read_file", "view_file": return .read
         case "edit", "edit_file", "replace_file_content", "multi_replace_file_content": return .edit
         case "write", "write_file", "write_to_file": return .write
         case "grep", "grep_search": return .grep
-        case "glob", "find_by_name": return .glob
+        case "glob", "find_by_name", "ls": return .glob
         case "task", "agent", "invoke_subagent": return .task          // Claude "Agent" is the subagent container too
         case "todowrite", "todo", "taskupdate": return .todoWrite
         case "webfetch": return .webFetch

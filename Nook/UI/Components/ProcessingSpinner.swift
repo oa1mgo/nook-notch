@@ -19,18 +19,26 @@ enum SessionLoadingStyle {
         case .codex:
             return Color(red: 0.35, green: 0.62, blue: 0.96)
         case .opencode:
-            return Color(red: 0.40, green: 0.80, blue: 0.40)
+            // OpenCode's mark is monochrome, so keep it neutral. This also
+            // reserves green for Trae's brand color (#32F08C).
+            return Color(red: 0.93, green: 0.95, blue: 0.97)
         case .cursor:
             return Color(red: 0.70, green: 0.70, blue: 0.68)
         case .antigravity:
             return Color(red: 0.62, green: 0.48, blue: 0.98)
+        case .trae:
+            // Official Trae brand green (#32F08C).
+            return Color(red: 0.196, green: 0.941, blue: 0.549)
+        case .workbuddy:
+            // WorkBuddy brand teal (#0FB99B) — deliberately distinct from
+            // Trae's green so the two desktop agents don't read as one.
+            return Color(red: 0.059, green: 0.725, blue: 0.608)
         }
     }
 }
 
 struct ProcessingSpinner: View {
     let color: Color
-    let provider: SessionProvider?
     @State private var phase: Int = 0
 
     private let timer = Timer.publish(
@@ -41,44 +49,20 @@ struct ProcessingSpinner: View {
 
     init(color: Color = SessionLoadingStyle.tint(for: .claude)) {
         self.color = color
-        self.provider = nil
     }
 
     init(provider: SessionProvider) {
         self.color = SessionLoadingStyle.tint(for: provider)
-        self.provider = provider
     }
 
-    @ViewBuilder
     var body: some View {
-        if provider == .codex {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-                let cycle = timeline.date.timeIntervalSinceReferenceDate
-                    .truncatingRemainder(dividingBy: 0.8) / 0.8
-
-                ZStack {
-                    Circle()
-                        .stroke(color.opacity(0.18), lineWidth: 1.6)
-
-                    Circle()
-                        .trim(from: 0.12, to: 0.72)
-                        .stroke(
-                            color,
-                            style: StrokeStyle(lineWidth: 1.8, lineCap: .round)
-                        )
-                        .rotationEffect(.degrees(cycle * 360))
-                }
+        Text(SessionLoadingStyle.symbols[phase % SessionLoadingStyle.symbols.count])
+            .font(.system(size: 16, weight: .bold))
+            .foregroundColor(color)
+            .frame(width: 16, alignment: .center)
+            .onReceive(timer) { _ in
+                phase = (phase + 1) % SessionLoadingStyle.symbols.count
             }
-            .frame(width: 16, height: 16)
-        } else {
-            Text(SessionLoadingStyle.symbols[phase % SessionLoadingStyle.symbols.count])
-                .font(.system(size: 16, weight: .bold))
-                .foregroundColor(color)
-                .frame(width: 16, alignment: .center)
-                .onReceive(timer) { _ in
-                    phase = (phase + 1) % SessionLoadingStyle.symbols.count
-                }
-        }
     }
 }
 
@@ -107,7 +91,7 @@ struct SessionLoadingRow: View {
     var body: some View {
         HStack(alignment: .center, spacing: 6) {
             ProcessingSpinner(provider: provider)
-                .frame(width: 6)
+                .frame(width: 16, height: 16)
 
             Text(baseText + dots)
                 .font(.system(size: 13))

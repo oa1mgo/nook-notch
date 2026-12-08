@@ -114,6 +114,30 @@ enum SessionEvent: Sendable {
     /// Antigravity stopped the current agent execution loop.
     case antigravityStopped(sessionId: String, cwd: String, terminationReason: String?, error: String?)
 
+    /// Trae conversation session started.
+    case traeSessionStarted(sessionId: String, cwd: String)
+
+    /// Trae entered a working state (prompt submitted or tool executed).
+    case traeProcessingStarted(sessionId: String, cwd: String)
+
+    /// Trae is waiting for the user to confirm something.
+    case traeWaitingForInput(sessionId: String, cwd: String)
+
+    /// Trae stopped the current turn.
+    case traeStopped(sessionId: String, cwd: String, status: String?)
+
+    /// WorkBuddy conversation session started.
+    case workbuddySessionStarted(sessionId: String, cwd: String)
+
+    /// WorkBuddy entered a working state (prompt submitted or tool executed).
+    case workbuddyProcessingStarted(sessionId: String, cwd: String)
+
+    /// WorkBuddy is waiting for the user to confirm something.
+    case workbuddyWaitingForInput(sessionId: String, cwd: String)
+
+    /// WorkBuddy stopped the current turn.
+    case workbuddyStopped(sessionId: String, cwd: String, status: String?)
+
     // MARK: - Unified ChatItem Updates (from provider adapters)
 
     /// A provider adapter produced a chat item operation (insert/update/remove).
@@ -361,6 +385,22 @@ extension SessionEvent: CustomStringConvertible {
             return "antigravityWaitingForInput(session: \(sessionId.prefix(8)))"
         case .antigravityStopped(let sessionId, _, let terminationReason, _):
             return "antigravityStopped(session: \(sessionId.prefix(8)), reason: \(terminationReason ?? "nil"))"
+        case .traeSessionStarted(let sessionId, _):
+            return "traeSessionStarted(session: \(sessionId.prefix(8)))"
+        case .traeProcessingStarted(let sessionId, _):
+            return "traeProcessingStarted(session: \(sessionId.prefix(8)))"
+        case .traeWaitingForInput(let sessionId, _):
+            return "traeWaitingForInput(session: \(sessionId.prefix(8)))"
+        case .traeStopped(let sessionId, _, let status):
+            return "traeStopped(session: \(sessionId.prefix(8)), status: \(status ?? "nil"))"
+        case .workbuddySessionStarted(let sessionId, _):
+            return "workbuddySessionStarted(session: \(sessionId.prefix(8)))"
+        case .workbuddyProcessingStarted(let sessionId, _):
+            return "workbuddyProcessingStarted(session: \(sessionId.prefix(8)))"
+        case .workbuddyWaitingForInput(let sessionId, _):
+            return "workbuddyWaitingForInput(session: \(sessionId.prefix(8)))"
+        case .workbuddyStopped(let sessionId, _, let status):
+            return "workbuddyStopped(session: \(sessionId.prefix(8)), status: \(status ?? "nil"))"
         case .permissionApproved(let sessionId, let toolUseId):
             return "permissionApproved(session: \(sessionId.prefix(8)), tool: \(toolUseId.prefix(12)))"
         case .permissionDenied(let sessionId, let toolUseId, _):

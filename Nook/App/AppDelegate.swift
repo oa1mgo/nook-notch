@@ -111,6 +111,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if AppSettings.opencodeHooksEnabled { OpencodeHookInstaller.installIfNeeded() }
             if AppSettings.cursorHooksEnabled { CursorHookInstaller.installIfNeeded() }
             if AppSettings.antigravityHooksEnabled { AntigravityHookInstaller.installIfNeeded() }
+            if AppSettings.traeHooksEnabled { TraeHookInstaller.installIfNeeded() }
+            if AppSettings.workBuddyHooksEnabled { WorkBuddyHookInstaller.installIfNeeded() }
         }
         NSApplication.shared.setActivationPolicy(.accessory)
 
