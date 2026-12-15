@@ -70,6 +70,32 @@ final class WorkBuddyAdapterTests: XCTestCase {
         XCTAssertNil(WorkBuddyHookAdapter.adapt(envelope))
     }
 
+    /// WorkBuddy asks for tool approval through PermissionRequest (captured
+    /// 2026-12-09 with a delete confirmation dialog). It must surface as
+    /// waiting for the user.
+    func testPermissionRequestEmitsWaitingForInput() throws {
+        let json = """
+        {
+          "origin": "workbuddy",
+          "hook_event_name": "PermissionRequest",
+          "session_id": "wb-permission",
+          "cwd": "/tmp/nook",
+          "tool_name": "Bash",
+          "tool_input": { "command": "rm -rf /tmp/x" }
+        }
+        """
+
+        let envelope = try JSONDecoder().decode(WorkBuddyHookEnvelope.self, from: Data(json.utf8))
+        let event = try XCTUnwrap(WorkBuddyHookAdapter.adapt(envelope))
+        if case .waitingForInput(let sessionId, _, let meta) = event {
+            XCTAssertEqual(sessionId, "wb-permission")
+            XCTAssertEqual(meta.kind, .permission)
+            XCTAssertEqual(meta.toolName, "Bash")
+        } else {
+            XCTFail("Expected waitingForInput, got \(event)")
+        }
+    }
+
     // MARK: - ChatItem & Hook Adaptation
 
     func testUserPromptSubmitEmitsStablePromptAndProcessing() throws {
@@ -372,6 +398,41 @@ final class WorkBuddyAdapterTests: XCTestCase {
 
         XCTAssertEqual(healed.session?.cwd, "/Users/me/project")
         XCTAssertEqual(healed.session?.projectName, "project")
+    }
+
+    func testReducerCwdRepairPreservesPromptMetaAndQuestionContext() {
+        // Regression: rebuilding SessionState to heal the cwd used to drop
+        // per-session waiting metadata, so the repaired row lost its
+        // question/permission affordance.
+        let context = AskUserQuestionContext(
+            sessionId: "wb-heal",
+            toolUseId: "tool-1",
+            questions: [],
+            requestId: nil,
+            provider: .workbuddy
+        )
+        let stale = SessionState(
+            sessionId: "wb-heal",
+            provider: .workbuddy,
+            cwd: "/",
+            projectName: "/",
+            phase: .waitingForInput,
+            promptMeta: PromptMeta(kind: .question, toolName: "AskUserQuestion"),
+            pendingQuestionContext: context
+        )
+
+        let healed = WorkBuddySessionStateReducer.reduce(
+            existingSession: stale,
+            sessionId: "wb-heal",
+            event: .waitingForInput(
+                cwd: "/Users/me/project",
+                meta: PromptMeta(kind: .question, toolName: "AskUserQuestion")
+            )
+        )
+
+        XCTAssertEqual(healed.session?.cwd, "/Users/me/project")
+        XCTAssertEqual(healed.session?.promptMeta, PromptMeta(kind: .question, toolName: "AskUserQuestion"))
+        XCTAssertEqual(healed.session?.pendingQuestionContext, context)
     }
 
     // MARK: - Hook Installer

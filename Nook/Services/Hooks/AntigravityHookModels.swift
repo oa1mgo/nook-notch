@@ -30,6 +30,9 @@ struct AntigravityHookEnvelope: Decodable, Sendable {
     let modelName: String?
     let lastUserInput: String?
     let cwdField: String?
+    /// Parent pid of the hook process, stamped by the Nook bridge. Antigravity
+    /// itself never sends a pid; this is the only host evidence available.
+    let pid: Int?
 
     let toolCall: ToolCallPayload?
     let stepIdx: Int?
@@ -54,6 +57,7 @@ struct AntigravityHookEnvelope: Decodable, Sendable {
         case modelName
         case lastUserInput
         case cwdField = "cwd"
+        case pid
         case toolCall
         case stepIdx
         case invocationNum
@@ -92,6 +96,7 @@ struct AntigravityHookEnvelope: Decodable, Sendable {
         modelName = try container.decodeIfPresent(String.self, forKey: .modelName)
         lastUserInput = try container.decodeIfPresent(String.self, forKey: .lastUserInput)
         cwdField = try container.decodeIfPresent(String.self, forKey: .cwdField)
+        pid = try container.decodeIfPresent(Int.self, forKey: .pid)
         toolCall = try container.decodeIfPresent(ToolCallPayload.self, forKey: .toolCall)
         stepIdx = try container.decodeIfPresent(Int.self, forKey: .stepIdx)
         invocationNum = try container.decodeIfPresent(Int.self, forKey: .invocationNum)
@@ -218,11 +223,15 @@ struct AntigravityHookEnvelope: Decodable, Sendable {
 }
 
 /// Narrow Antigravity event surface consumed by SessionStore.
+///
+/// `pid` is the bridge-stamped hook parent pid (see `AntigravityHookEnvelope`),
+/// forwarded so SessionStore can precompute the host without ever running `ps`
+/// on the main thread.
 enum AntigravitySessionEvent: Sendable {
-    case sessionStart(sessionId: String, cwd: String)
-    case processingStarted(sessionId: String, cwd: String)
-    case waitingForInput(sessionId: String, cwd: String)
-    case stop(sessionId: String, cwd: String, terminationReason: String?, error: String?)
+    case sessionStart(sessionId: String, cwd: String, pid: Int?)
+    case processingStarted(sessionId: String, cwd: String, pid: Int?)
+    case waitingForInput(sessionId: String, cwd: String, meta: PromptMeta, pid: Int?)
+    case stop(sessionId: String, cwd: String, terminationReason: String?, error: String?, pid: Int?)
 }
 
 private extension String {

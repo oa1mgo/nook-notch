@@ -22,11 +22,11 @@ final class QuestionReplyProviderTests: XCTestCase {
     // swift_task_deinitOnExecutor (isolated-deinit hop with no task context).
     func testRegistryReturnsRegisteredProvider() async throws {
         let registry = QuestionReplyProviderRegistry()
-        registry.register(TerminalFallbackProvider(provider: .claude))
+        registry.register(OpencodeQuestionReplyProvider())
 
-        let resolved = try registry.provider(for: makeSession(provider: .claude))
-        XCTAssertFalse(resolved.supportsInlineAnswer)
-        XCTAssertEqual(resolved.provider, .claude)
+        let resolved = try registry.provider(for: makeSession(provider: .opencode))
+        XCTAssertTrue(resolved.supportsInlineAnswer)
+        XCTAssertEqual(resolved.provider, .opencode)
     }
 
     func testRegistryThrowsOnMissingProvider() async throws {
@@ -36,34 +36,9 @@ final class QuestionReplyProviderTests: XCTestCase {
         }
     }
 
-    func testTerminalFallbackDoesNotSupportInline() {
-        XCTAssertFalse(TerminalFallbackProvider(provider: .codex).supportsInlineAnswer)
-    }
-
     func testOpencodeSupportsInline() {
         let provider = OpencodeQuestionReplyProvider()
         XCTAssertTrue(provider.supportsInlineAnswer)
         XCTAssertEqual(provider.provider, .opencode)
-    }
-
-    func testTerminalFallbackSendAnswerThrows() async throws {
-        let question = QuestionItem(
-            question: "Pick one",
-            header: "Choice",
-            options: [QuestionOption(label: "A", description: nil)],
-            multiple: false,
-            custom: true
-        )
-        do {
-            try await TerminalFallbackProvider(provider: .claude).sendAnswer(
-                sessionId: "session",
-                requestId: "req-1",
-                questions: [question],
-                answers: [["A"]]
-            )
-            XCTFail("sendAnswer should throw for terminal fallback")
-        } catch {
-            XCTAssertEqual(error as? QuestionReplyError, .unsupportedProvider)
-        }
     }
 }

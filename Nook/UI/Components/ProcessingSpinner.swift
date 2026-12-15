@@ -33,6 +33,9 @@ enum SessionLoadingStyle {
             // WorkBuddy brand teal (#0FB99B) — deliberately distinct from
             // Trae's green so the two desktop agents don't read as one.
             return Color(red: 0.059, green: 0.725, blue: 0.608)
+        case .minimax:
+            // MiniMax Code brand blue (#00B0FF) from the octopus mark.
+            return Color(red: 0.0, green: 0.69, blue: 1.0)
         }
     }
 }
@@ -90,8 +93,12 @@ struct SessionLoadingRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 6) {
+            // Keep the 6pt icon column so the spinner center lines up with
+            // tool-row status dots; the trailing padding supplies the text
+            // gap that the old 16pt-wide frame used to provide.
             ProcessingSpinner(provider: provider)
-                .frame(width: 16, height: 16)
+                .frame(width: 6, height: 16)
+                .padding(.trailing, 4)
 
             Text(baseText + dots)
                 .font(.system(size: 13))

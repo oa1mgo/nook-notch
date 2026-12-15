@@ -191,6 +191,13 @@ actor SessionStore {
         Mixpanel.safeMainInstance()
     }
 
+    /// Resolves terminal-vs-desktop host off the main thread whenever a
+    /// session's pid changes. UI only reads `SessionState.host`.
+    private let hostDetector: DesktopHostDetector
+    /// In-flight resolution tokens; a newer resolution for the same session
+    /// invalidates the older result.
+    private var hostResolutionTokens: [String: UUID] = [:]
+
     // MARK: - Initialization
 
     init(
@@ -199,12 +206,14 @@ actor SessionStore {
         pendingChatItemPolicy: PendingChatItemBuffer.Policy = .init(),
         pendingChatItemClock: @escaping @Sendable () -> TimeInterval = {
             Foundation.ProcessInfo.processInfo.systemUptime
-        }
+        },
+        hostDetector: DesktopHostDetector = .live
     ) {
         self.claudeReader = claudeReader
         self.claudeSyncDebounceNs = claudeSyncDebounceNs
         self.earlyChatItemBuffer = PendingChatItemBuffer(policy: pendingChatItemPolicy)
         self.pendingChatItemClock = pendingChatItemClock
+        self.hostDetector = hostDetector
     }
 
     /// Debug-log description that keeps ids but redacts conversation content.
@@ -322,17 +331,17 @@ actor SessionStore {
         case .cursorSessionEnded(let sessionId):
             processCursorSessionEnd(sessionId: sessionId)
 
-        case .antigravitySessionStarted(let sessionId, let cwd):
-            processAntigravitySessionStart(sessionId: sessionId, cwd: cwd)
+        case .antigravitySessionStarted(let sessionId, let cwd, let pid):
+            processAntigravitySessionStart(sessionId: sessionId, cwd: cwd, pid: pid)
 
-        case .antigravityProcessingStarted(let sessionId, let cwd):
-            processAntigravityProcessingStarted(sessionId: sessionId, cwd: cwd)
+        case .antigravityProcessingStarted(let sessionId, let cwd, let pid):
+            processAntigravityProcessingStarted(sessionId: sessionId, cwd: cwd, pid: pid)
 
-        case .antigravityWaitingForInput(let sessionId, let cwd):
-            processAntigravityWaitingForInput(sessionId: sessionId, cwd: cwd)
+        case .antigravityWaitingForInput(let sessionId, let cwd, let meta, let pid):
+            processAntigravityWaitingForInput(sessionId: sessionId, cwd: cwd, meta: meta, pid: pid)
 
-        case .antigravityStopped(let sessionId, let cwd, let terminationReason, let error):
-            processAntigravityStop(sessionId: sessionId, cwd: cwd, terminationReason: terminationReason, error: error)
+        case .antigravityStopped(let sessionId, let cwd, let terminationReason, let error, let pid):
+            processAntigravityStop(sessionId: sessionId, cwd: cwd, terminationReason: terminationReason, error: error, pid: pid)
 
         case .traeSessionStarted(let sessionId, let cwd):
             processTraeSessionStart(sessionId: sessionId, cwd: cwd)
@@ -340,8 +349,8 @@ actor SessionStore {
         case .traeProcessingStarted(let sessionId, let cwd):
             processTraeProcessingStarted(sessionId: sessionId, cwd: cwd)
 
-        case .traeWaitingForInput(let sessionId, let cwd):
-            processTraeWaitingForInput(sessionId: sessionId, cwd: cwd)
+        case .traeWaitingForInput(let sessionId, let cwd, let meta):
+            processTraeWaitingForInput(sessionId: sessionId, cwd: cwd, meta: meta)
 
         case .traeStopped(let sessionId, let cwd, let status):
             processTraeStop(sessionId: sessionId, cwd: cwd, status: status)
@@ -352,11 +361,23 @@ actor SessionStore {
         case .workbuddyProcessingStarted(let sessionId, let cwd):
             processWorkBuddyProcessingStarted(sessionId: sessionId, cwd: cwd)
 
-        case .workbuddyWaitingForInput(let sessionId, let cwd):
-            processWorkBuddyWaitingForInput(sessionId: sessionId, cwd: cwd)
+        case .workbuddyWaitingForInput(let sessionId, let cwd, let meta):
+            processWorkBuddyWaitingForInput(sessionId: sessionId, cwd: cwd, meta: meta)
 
         case .workbuddyStopped(let sessionId, let cwd, let status):
             processWorkBuddyStop(sessionId: sessionId, cwd: cwd, status: status)
+
+        case .minimaxSessionStarted(let sessionId, let cwd):
+            processMiniMaxSessionStart(sessionId: sessionId, cwd: cwd)
+
+        case .minimaxProcessingStarted(let sessionId, let cwd):
+            processMiniMaxProcessingStarted(sessionId: sessionId, cwd: cwd)
+
+        case .minimaxWaitingForInput(let sessionId, let cwd, let meta):
+            processMiniMaxWaitingForInput(sessionId: sessionId, cwd: cwd, meta: meta)
+
+        case .minimaxStopped(let sessionId, let cwd, let status):
+            processMiniMaxStop(sessionId: sessionId, cwd: cwd, status: status)
 
         case .chatItemUpdate(let update):
             applyChatItemUpdateIfRegistered(update)
@@ -382,6 +403,11 @@ actor SessionStore {
 
         case .permissionSocketFailed(let sessionId, let toolUseId):
             await processSocketFailure(sessionId: sessionId, toolUseId: toolUseId)
+
+        case .answerRouteChanged:
+            // Connection-layer fact only: re-publish so the UI re-evaluates
+            // `canReplyPermission` instead of keeping a stale affordance.
+            publishState()
 
         case .interruptDetected(let sessionId):
             await processInterrupt(sessionId: sessionId)
@@ -524,7 +550,11 @@ actor SessionStore {
 
         let newPhase = event.determinePhase()
 
-        if session.phase.canTransition(to: newPhase) {
+        if newPhase.isWaiting {
+            if !session.enterWaiting(newPhase, meta: event.promptMeta) {
+                Self.logger.debug("Invalid transition: \(String(describing: session.phase), privacy: .public) -> \(String(describing: newPhase), privacy: .public), ignoring")
+            }
+        } else if session.phase.canTransition(to: newPhase) {
             session.phase = newPhase
         } else {
             Self.logger.debug("Invalid transition: \(String(describing: session.phase), privacy: .public) -> \(String(describing: newPhase), privacy: .public), ignoring")
@@ -664,12 +694,15 @@ actor SessionStore {
                 provider: session.provider,
                 cwd: cwd,
                 pid: session.pid, tty: session.tty, isInTmux: session.isInTmux,
+                host: session.host, hostResolvedForPid: session.hostResolvedForPid,
                 phase: session.phase,
+                promptMeta: session.promptMeta,
                 chatItems: session.chatItems,
                 toolTracker: session.toolTracker,
                 subagentState: session.subagentState,
                 conversationInfo: session.conversationInfo,
                 needsClearReconciliation: session.needsClearReconciliation,
+                pendingQuestionContext: session.pendingQuestionContext,
                 completionNotificationAt: session.completionNotificationAt,
                 lastActivity: session.lastActivity,
                 createdAt: session.createdAt
@@ -896,9 +929,10 @@ actor SessionStore {
             receivedAt: now
         )
         let targetPhase = SessionPhase.waitingForTerminalApproval(context)
-        if session.phase.canTransition(to: targetPhase) {
-            session.phase = targetPhase
-        }
+        _ = session.enterWaiting(
+            targetPhase,
+            meta: PromptMeta(kind: .permission, toolName: displayToolName)
+        )
 
         if let resolvedToolUseId {
             updateToolStatus(in: &session, toolId: resolvedToolUseId, status: .waitingForApproval)
@@ -1060,12 +1094,15 @@ actor SessionStore {
                 provider: session.provider,
                 cwd: cwd,
                 pid: session.pid, tty: session.tty, isInTmux: session.isInTmux,
+                host: session.host, hostResolvedForPid: session.hostResolvedForPid,
                 phase: session.phase,
+                promptMeta: session.promptMeta,
                 chatItems: session.chatItems,
                 toolTracker: session.toolTracker,
                 subagentState: session.subagentState,
                 conversationInfo: session.conversationInfo,
                 needsClearReconciliation: session.needsClearReconciliation,
+                pendingQuestionContext: session.pendingQuestionContext,
                 completionNotificationAt: session.completionNotificationAt,
                 lastActivity: session.lastActivity,
                 createdAt: session.createdAt
@@ -1225,8 +1262,7 @@ actor SessionStore {
             provider: .opencode
         )
         DebugLog.shared.write("[opencode-phase] waitingForUserInput session=\(sessionId.prefix(8)) currentPhase=\(session.phase) requestID=\(mergedRequestId ?? "<nil>") questions=\(mergedQuestions.count)")
-        if session.phase.canTransition(to: .waitingForInput) {
-            session.phase = .waitingForInput
+        if session.enterWaiting(.waitingForInput, meta: PromptMeta(kind: .question)) {
             DebugLog.shared.write("[opencode-phase] waitingForUserInput → phase set to .waitingForInput")
         } else {
             DebugLog.shared.write("[opencode-phase] waitingForUserInput → transition rejected from \(session.phase)")
@@ -1429,9 +1465,10 @@ actor SessionStore {
         // .waitingForApproval (not .waitingForTerminalApproval) so the UI
         // renders the Allow/Deny/Always buttons that can reply to it.
         let targetPhase = SessionPhase.waitingForApproval(context)
-        if session.phase.canTransition(to: targetPhase) {
-            session.phase = targetPhase
-        }
+        _ = session.enterWaiting(
+            targetPhase,
+            meta: PromptMeta(kind: .permission, toolName: permission)
+        )
 
         if let toolUseId, !toolUseId.isEmpty {
             updateToolStatus(in: &session, toolId: toolUseId, status: .waitingForApproval)
@@ -1556,27 +1593,28 @@ actor SessionStore {
 
     // MARK: - Antigravity Lifecycle Processing
 
-    private func processAntigravitySessionStart(sessionId: String, cwd: String) {
-        applyAntigravityLifecycle(sessionId: sessionId, event: .sessionStart(cwd: cwd))
+    private func processAntigravitySessionStart(sessionId: String, cwd: String, pid: Int?) {
+        applyAntigravityLifecycle(sessionId: sessionId, event: .sessionStart(cwd: cwd, pid: pid))
     }
 
-    private func processAntigravityProcessingStarted(sessionId: String, cwd: String) {
-        applyAntigravityLifecycle(sessionId: sessionId, event: .processingStarted(cwd: cwd))
+    private func processAntigravityProcessingStarted(sessionId: String, cwd: String, pid: Int?) {
+        applyAntigravityLifecycle(sessionId: sessionId, event: .processingStarted(cwd: cwd, pid: pid))
     }
 
-    private func processAntigravityWaitingForInput(sessionId: String, cwd: String) {
-        applyAntigravityLifecycle(sessionId: sessionId, event: .waitingForInput(cwd: cwd))
+    private func processAntigravityWaitingForInput(sessionId: String, cwd: String, meta: PromptMeta, pid: Int?) {
+        applyAntigravityLifecycle(sessionId: sessionId, event: .waitingForInput(cwd: cwd, meta: meta, pid: pid))
     }
 
     private func processAntigravityStop(
         sessionId: String,
         cwd: String,
         terminationReason: String?,
-        error: String?
+        error: String?,
+        pid: Int?
     ) {
         applyAntigravityLifecycle(
             sessionId: sessionId,
-            event: .stop(cwd: cwd, terminationReason: terminationReason, error: error)
+            event: .stop(cwd: cwd, terminationReason: terminationReason, error: error, pid: pid)
         )
     }
 
@@ -1593,9 +1631,14 @@ actor SessionStore {
         let wasMissing = sessions[sessionId] == nil
         if wasMissing {
             switch event {
-            case .sessionStart(let cwd), .processingStarted(let cwd),
-                 .waitingForInput(let cwd), .stop(let cwd, _, _):
-                _ = registerNewSession(SessionState(sessionId: sessionId, provider: .antigravity, cwd: cwd))
+            case .sessionStart(let cwd, let pid), .processingStarted(let cwd, let pid),
+                 .waitingForInput(let cwd, _, let pid), .stop(let cwd, _, _, let pid):
+                _ = registerNewSession(SessionState(
+                    sessionId: sessionId,
+                    provider: .antigravity,
+                    cwd: cwd,
+                    pid: pid
+                ))
             }
         }
 
@@ -1628,8 +1671,8 @@ actor SessionStore {
         applyTraeLifecycle(sessionId: sessionId, event: .processingStarted(cwd: cwd))
     }
 
-    private func processTraeWaitingForInput(sessionId: String, cwd: String) {
-        applyTraeLifecycle(sessionId: sessionId, event: .waitingForInput(cwd: cwd))
+    private func processTraeWaitingForInput(sessionId: String, cwd: String, meta: PromptMeta) {
+        applyTraeLifecycle(sessionId: sessionId, event: .waitingForInput(cwd: cwd, meta: meta))
     }
 
     private func processTraeStop(sessionId: String, cwd: String, status: String?) {
@@ -1650,7 +1693,7 @@ actor SessionStore {
         if wasMissing {
             switch event {
             case .sessionStart(let cwd), .processingStarted(let cwd),
-                 .waitingForInput(let cwd), .stop(let cwd, _):
+                 .waitingForInput(let cwd, _), .stop(let cwd, _):
                 _ = registerNewSession(SessionState(sessionId: sessionId, provider: .trae, cwd: cwd))
             }
         }
@@ -1684,8 +1727,8 @@ actor SessionStore {
         applyWorkBuddyLifecycle(sessionId: sessionId, event: .processingStarted(cwd: cwd))
     }
 
-    private func processWorkBuddyWaitingForInput(sessionId: String, cwd: String) {
-        applyWorkBuddyLifecycle(sessionId: sessionId, event: .waitingForInput(cwd: cwd))
+    private func processWorkBuddyWaitingForInput(sessionId: String, cwd: String, meta: PromptMeta) {
+        applyWorkBuddyLifecycle(sessionId: sessionId, event: .waitingForInput(cwd: cwd, meta: meta))
     }
 
     private func processWorkBuddyStop(sessionId: String, cwd: String, status: String?) {
@@ -1706,7 +1749,7 @@ actor SessionStore {
         if wasMissing {
             switch event {
             case .sessionStart(let cwd), .processingStarted(let cwd),
-                 .waitingForInput(let cwd), .stop(let cwd, _):
+                 .waitingForInput(let cwd, _), .stop(let cwd, _):
                 _ = registerNewSession(SessionState(sessionId: sessionId, provider: .workbuddy, cwd: cwd))
             }
         }
@@ -1727,6 +1770,62 @@ actor SessionStore {
 
         if wasMissing && result.session != nil {
             mixpanel?.track(event: "Session Started", properties: ["provider": "workbuddy"])
+        }
+    }
+
+    // MARK: - MiniMax Lifecycle Processing
+
+    private func processMiniMaxSessionStart(sessionId: String, cwd: String) {
+        applyMiniMaxLifecycle(sessionId: sessionId, event: .sessionStart(cwd: cwd))
+    }
+
+    private func processMiniMaxProcessingStarted(sessionId: String, cwd: String) {
+        applyMiniMaxLifecycle(sessionId: sessionId, event: .processingStarted(cwd: cwd))
+    }
+
+    private func processMiniMaxWaitingForInput(sessionId: String, cwd: String, meta: PromptMeta) {
+        applyMiniMaxLifecycle(sessionId: sessionId, event: .waitingForInput(cwd: cwd, meta: meta))
+    }
+
+    private func processMiniMaxStop(sessionId: String, cwd: String, status: String?) {
+        applyMiniMaxLifecycle(sessionId: sessionId, event: .stop(cwd: cwd, status: status))
+    }
+
+    private func applyMiniMaxLifecycle(
+        sessionId: String,
+        event: MiniMaxSessionStateReducer.Event
+    ) {
+        if let existingSession = sessions[sessionId],
+           existingSession.provider != .minimax {
+            writeDebugLogAsync("[minimax-lifecycle] ignored provider-mismatch session=\(sessionId) existingProvider=\(existingSession.provider.rawValue)")
+            return
+        }
+
+        let wasMissing = sessions[sessionId] == nil
+        if wasMissing {
+            switch event {
+            case .sessionStart(let cwd), .processingStarted(let cwd),
+                 .waitingForInput(let cwd, _), .stop(let cwd, _):
+                _ = registerNewSession(SessionState(sessionId: sessionId, provider: .minimax, cwd: cwd))
+            }
+        }
+
+        let result = MiniMaxSessionStateReducer.reduce(
+            existingSession: sessions[sessionId],
+            sessionId: sessionId,
+            event: event
+        )
+
+        if let session = result.session {
+            sessions[sessionId] = session
+        }
+
+        if let debugMessage = result.debugMessage {
+            writeDebugLogAsync(debugMessage)
+        }
+
+        if wasMissing && result.session != nil {
+            mixpanel?.track(event: "Session Started", properties: ["provider": "minimax"])
         }
     }
 
@@ -1883,7 +1982,7 @@ actor SessionStore {
                             toolInput: nil,
                             receivedAt: nextPending.timestamp
                         ))
-                        session.phase = newPhase
+                        _ = session.enterWaiting(newPhase, meta: PromptMeta(kind: .permission, toolName: nextPending.name))
                     } else if session.phase.canTransition(to: .processing) {
                         session.phase = .processing
                     }
@@ -2472,8 +2571,7 @@ actor SessionStore {
                 toolInput: nil,  // We don't have the input stored in chatItems
                 receivedAt: nextPending.timestamp
             ))
-            if session.phase.canTransition(to: newPhase) {
-                session.phase = newPhase
+            if session.enterWaiting(newPhase, meta: PromptMeta(kind: .permission, toolName: nextPending.name)) {
                 Self.logger.debug("Switched to next pending tool: \(nextPending.id.prefix(12), privacy: .public)")
             } else {
                 Self.logger.warning("permissionApproved: cannot transition to next pending tool phase current=\(String(describing: session.phase), privacy: .public) target=\(String(describing: newPhase), privacy: .public)")
@@ -2546,7 +2644,7 @@ actor SessionStore {
                     toolInput: nil,
                     receivedAt: nextPending.timestamp
                 ))
-                session.phase = newPhase
+                _ = session.enterWaiting(newPhase, meta: PromptMeta(kind: .permission, toolName: nextPending.name))
                 Self.logger.debug("Switched to next pending tool after completion: \(nextPending.id.prefix(12), privacy: .public)")
             } else {
                 if session.phase.canTransition(to: .processing) {
@@ -2591,8 +2689,7 @@ actor SessionStore {
                 toolInput: nil,
                 receivedAt: nextPending.timestamp
             ))
-            if session.phase.canTransition(to: newPhase) {
-                session.phase = newPhase
+            if session.enterWaiting(newPhase, meta: PromptMeta(kind: .permission, toolName: nextPending.name)) {
                 Self.logger.debug("Switched to next pending tool after denial: \(nextPending.id.prefix(12), privacy: .public)")
             }
         } else {
@@ -2627,8 +2724,7 @@ actor SessionStore {
                 toolInput: nil,
                 receivedAt: nextPending.timestamp
             ))
-            if session.phase.canTransition(to: newPhase) {
-                session.phase = newPhase
+            if session.enterWaiting(newPhase, meta: PromptMeta(kind: .permission, toolName: nextPending.name)) {
                 Self.logger.debug("Switched to next pending tool after socket failure: \(nextPending.id.prefix(12), privacy: .public)")
             }
         } else {
@@ -2848,6 +2944,7 @@ actor SessionStore {
     /// Hidden Codex startup sessions retain suppression until explicitly ended.
     private func removeSession(sessionId: String, preservingCodexSuppression: Bool = false) {
         sessions.removeValue(forKey: sessionId)
+        hostResolutionTokens.removeValue(forKey: sessionId)
         cancelPendingSync(sessionId: sessionId)
         cancelPermissionPromptNotification(sessionId: sessionId)
         blockOrderings.removeValue(forKey: sessionId)
@@ -3214,7 +3311,7 @@ actor SessionStore {
 
     private func shouldRemoveWhenProcessExits(_ session: SessionState) -> Bool {
         switch session.provider {
-        case .codex, .antigravity, .trae, .workbuddy:
+        case .codex, .antigravity, .trae, .workbuddy, .minimax:
             // Codex runtime pids are best-effort hints for focusing a live turn.
             // Antigravity/Trae/WorkBuddy sessions are owned by their desktop apps
             // and have no per-session pid; completed sessions remain visible
@@ -3245,8 +3342,46 @@ actor SessionStore {
     // MARK: - State Publishing
 
     private func publishState() {
+        refreshHostsIfNeeded()
         let sortedSessions = Array(sessions.values).sorted { $0.projectName < $1.projectName }
         sessionsSubject.send(sortedSessions)
+    }
+
+    /// Kick host detection for every session whose pid is new or changed.
+    /// Runs synchronously only to compare ids; the `ps` work happens in a
+    /// detached task.
+    private func refreshHostsIfNeeded() {
+        for (sessionId, session) in sessions {
+            guard let pid = session.pid else {
+                if session.host != nil || session.hostResolvedForPid != nil {
+                    sessions[sessionId]?.host = nil
+                    sessions[sessionId]?.hostResolvedForPid = nil
+                }
+                continue
+            }
+            if session.hostResolvedForPid == pid, session.host != nil { continue }
+            scheduleHostResolution(sessionId: sessionId, pid: pid, provider: session.provider)
+        }
+    }
+
+    private func scheduleHostResolution(sessionId: String, pid: Int, provider: SessionProvider) {
+        let token = UUID()
+        hostResolutionTokens[sessionId] = token
+        let detector = hostDetector
+        Task.detached(priority: .utility) { [weak self] in
+            let host = detector.host(for: pid, provider: provider)
+            await self?.applyResolvedHost(sessionId: sessionId, pid: pid, token: token, host: host)
+        }
+    }
+
+    private func applyResolvedHost(sessionId: String, pid: Int, token: UUID, host: SessionHost) {
+        guard hostResolutionTokens[sessionId] == token,
+              var session = sessions[sessionId],
+              session.pid == pid else { return }
+        session.host = host
+        session.hostResolvedForPid = pid
+        sessions[sessionId] = session
+        publishState()
     }
 
     /// Hold the prompt notification briefly so an auto-answered prompt
@@ -3317,6 +3452,7 @@ actor SessionStore {
             task.cancel()
         }
         sessions.removeAll()
+        hostResolutionTokens.removeAll()
         claudeSyncTasks.removeAll()
         claudeReads.removeAll()
         for task in codexSyncTasks.values { task.cancel() }

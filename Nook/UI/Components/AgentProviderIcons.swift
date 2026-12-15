@@ -34,6 +34,8 @@ struct AgentIcon: View {
             TraeLogoIcon(size: size, color: color, isAnimating: animate)
         case .workbuddy:
             WorkBuddyLogoIcon(size: size, color: color, isAnimating: animate)
+        case .minimax:
+            MiniMaxLogoIcon(size: size, color: color, isAnimating: animate)
         }
     }
 }
@@ -259,6 +261,49 @@ struct ChatGPTLogoIcon: View {
                 .scaleEffect(isAnimating ? CGFloat(0.88 + 0.12 * easedPulse) : 1.0)
                 .opacity(isAnimating ? 0.72 + 0.28 * easedPulse : 1.0)
         }
+    }
+}
+
+/// MiniMax Code product mark: the blue octopus the current app ships with
+/// (not the flat `minimax` glyph on lobehub). Rendered as a template so it
+/// inherits the provider tint like the other monochrome marks.
+struct MiniMaxLogoIcon: View {
+    let size: CGFloat
+    let color: Color
+    var isAnimating: Bool = false
+
+    @State private var pulse: Bool = false
+
+    init(size: CGFloat = 16, color: Color = .white, isAnimating: Bool = false) {
+        self.size = size
+        self.color = color
+        self.isAnimating = isAnimating
+    }
+
+    var body: some View {
+        Image("MiniMaxCodeLogo")
+            .resizable()
+            .renderingMode(.template)
+            .interpolation(.high)
+            .scaledToFit()
+            .foregroundStyle(color)
+            .frame(width: size, height: size)
+            .opacity(isAnimating ? (pulse ? 1.0 : 0.45) : 1.0)
+            .onAppear {
+                guard isAnimating else { return }
+                withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) {
+                    pulse = true
+                }
+            }
+            .onChange(of: isAnimating) { _, value in
+                if value {
+                    withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) {
+                        pulse = true
+                    }
+                } else {
+                    pulse = false
+                }
+            }
     }
 }
 

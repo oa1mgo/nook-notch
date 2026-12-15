@@ -247,7 +247,7 @@ struct WorkBuddyHookEnvelope: Decodable, Sendable {
 enum WorkBuddySessionEvent: Sendable {
     case sessionStart(sessionId: String, cwd: String)
     case processingStarted(sessionId: String, cwd: String)
-    case waitingForInput(sessionId: String, cwd: String)
+    case waitingForInput(sessionId: String, cwd: String, meta: PromptMeta)
     case stop(sessionId: String, cwd: String, status: String?)
 }
 

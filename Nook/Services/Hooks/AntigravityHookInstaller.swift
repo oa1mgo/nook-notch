@@ -92,6 +92,11 @@ struct AntigravityHookInstaller {
                     event = json.loads(raw.decode("utf-8"))
                     if isinstance(event, dict):
                         event["origin"] = "antigravity"
+                        # Antigravity lifecycle payloads carry no pid. The hook
+                        # process is spawned by the agent, so its parent pid is
+                        # the only host evidence available; SessionStore walks
+                        # the ancestry from here.
+                        event.setdefault("pid", os.getppid())
                         payload = (json.dumps(event, separators=(",", ":")) + "\\n").encode("utf-8")
                 except Exception:
                     pass

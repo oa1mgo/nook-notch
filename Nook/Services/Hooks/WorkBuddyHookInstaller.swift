@@ -23,6 +23,7 @@ struct WorkBuddyHookInstaller {
         "SessionStart",
         "UserPromptSubmit",
         "PreToolUse",
+        "PermissionRequest",
         "PostToolUse",
         "PostToolUseFailure",
         "Stop",

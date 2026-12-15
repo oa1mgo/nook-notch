@@ -157,6 +157,7 @@ enum PeekStatusResolver {
         case .antigravity: return 4
         case .trae: return 5
         case .workbuddy: return 6
+        case .minimax: return 7
         }
     }
 }

@@ -61,6 +61,29 @@ final class AntigravityAdapterTests: XCTestCase {
         XCTAssertEqual(envelope.toolUseId, "antigravity-conv-agy-fallback-step-3")
     }
 
+    func testBridgeStampedPidFlowsIntoSessionEvent() throws {
+        // Antigravity payloads carry no pid; the bridge stamps the hook
+        // process's parent pid so SessionStore can precompute the desktop host.
+        let json = """
+        {
+          "origin": "antigravity",
+          "hookEventName": "PreInvocation",
+          "conversationId": "conv-pid",
+          "cwd": "/tmp/nook",
+          "pid": 4321
+        }
+        """
+
+        let envelope = try JSONDecoder().decode(AntigravityHookEnvelope.self, from: Data(json.utf8))
+        XCTAssertEqual(envelope.pid, 4321)
+
+        guard case .processingStarted(let sessionId, _, let pid) = AntigravityHookAdapter.adapt(envelope) else {
+            return XCTFail("Expected processingStarted event")
+        }
+        XCTAssertEqual(sessionId, "conv-pid")
+        XCTAssertEqual(pid, 4321)
+    }
+
     func testNonAntigravityPayloadIsRejected() throws {
         let cursorJson = """
         {
@@ -103,7 +126,7 @@ final class AntigravityAdapterTests: XCTestCase {
         }
 
         XCTAssertEqual(result1.passthroughEvents.count, 1)
-        if case .processingStarted(let sessionId, let cwd) = result1.passthroughEvents.first {
+        if case .processingStarted(let sessionId, let cwd, _) = result1.passthroughEvents.first {
             XCTAssertEqual(sessionId, "conv-1")
             XCTAssertEqual(cwd, "/tmp/nook")
         } else {
@@ -132,7 +155,8 @@ final class AntigravityAdapterTests: XCTestCase {
         let result = AntigravityChatItemAdapter.shared.adaptAndConvert(envelope)
 
         XCTAssertEqual(result.chatItemUpdates.count, 1)
-        if case .waitingForInput(let sessionId, _) = result.passthroughEvents.first {
+        if case .waitingForInput(let sessionId, _, let meta, _) = result.passthroughEvents.first {
+            XCTAssertEqual(meta.kind, .question)
             XCTAssertEqual(sessionId, "conv-q")
         } else {
             XCTFail("Expected waitingForInput event for ask_question tool")
@@ -210,7 +234,7 @@ final class AntigravityAdapterTests: XCTestCase {
         let normalStop = AntigravitySessionStateReducer.reduce(
             existingSession: session,
             sessionId: "agy-1",
-            event: .stop(cwd: "/tmp/nook", terminationReason: "NO_TOOL_CALL", error: nil)
+            event: .stop(cwd: "/tmp/nook", terminationReason: "NO_TOOL_CALL", error: nil, pid: nil)
         )
         XCTAssertEqual(normalStop.session?.phase, .idle)
         XCTAssertNotNil(normalStop.session?.completionNotificationAt)
@@ -223,7 +247,7 @@ final class AntigravityAdapterTests: XCTestCase {
         let canceledStop = AntigravitySessionStateReducer.reduce(
             existingSession: session,
             sessionId: "agy-1",
-            event: .stop(cwd: "/tmp/nook", terminationReason: "USER_CANCELED", error: nil)
+            event: .stop(cwd: "/tmp/nook", terminationReason: "USER_CANCELED", error: nil, pid: nil)
         )
         XCTAssertEqual(canceledStop.session?.phase, .idle)
         XCTAssertNil(canceledStop.session?.completionNotificationAt)
@@ -236,7 +260,7 @@ final class AntigravityAdapterTests: XCTestCase {
         let errorStop = AntigravitySessionStateReducer.reduce(
             existingSession: session,
             sessionId: "agy-1",
-            event: .stop(cwd: "/tmp/nook", terminationReason: "ERROR", error: "boom")
+            event: .stop(cwd: "/tmp/nook", terminationReason: "ERROR", error: "boom", pid: nil)
         )
         XCTAssertEqual(errorStop.session?.phase, .idle)
         XCTAssertNil(errorStop.session?.completionNotificationAt)
@@ -259,10 +283,38 @@ final class AntigravityAdapterTests: XCTestCase {
         let result = AntigravitySessionStateReducer.reduce(
             existingSession: claudeSession,
             sessionId: "shared-id",
-            event: .processingStarted(cwd: "/tmp/nook")
+            event: .processingStarted(cwd: "/tmp/nook", pid: nil)
         )
         XCTAssertNil(result.session)
         XCTAssertFalse(result.didCreateSession)
+    }
+
+    func testReducerAdoptsBridgePidAndInvalidatesStaleHost() {
+        let staleHostSession = SessionState(
+            sessionId: "agy-pid",
+            provider: .antigravity,
+            cwd: "/tmp/nook",
+            projectName: "nook",
+            pid: 111,
+            host: .terminal,
+            hostResolvedForPid: 111,
+            phase: .idle
+        )
+
+        let result = AntigravitySessionStateReducer.reduce(
+            existingSession: staleHostSession,
+            sessionId: "agy-pid",
+            event: .waitingForInput(
+                cwd: "/tmp/nook",
+                meta: PromptMeta(kind: .question, toolName: "ask_question"),
+                pid: 222
+            )
+        )
+
+        XCTAssertEqual(result.session?.pid, 222)
+        XCTAssertNil(result.session?.host, "Host resolved for the old pid must be discarded")
+        XCTAssertNil(result.session?.hostResolvedForPid)
+        XCTAssertEqual(result.session?.promptMeta?.kind, .question)
     }
 
     // MARK: - ToolKind Classification
@@ -306,6 +358,15 @@ final class AntigravityAdapterTests: XCTestCase {
 
         AntigravityHookInstaller.installIfNeeded(configDir: tempDir)
         XCTAssertTrue(AntigravityHookInstaller.isInstalled(configDir: tempDir))
+
+        // The bridge is the only pid source for Antigravity (see
+        // AntigravityHookEnvelope.pid) — pin the stamp so it cannot be dropped.
+        let bridgeScript = try String(
+            contentsOf: tempDir.appendingPathComponent("hooks/nook-antigravity-hook.py"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(bridgeScript.contains("os.getppid()"))
+        XCTAssertTrue(bridgeScript.contains("event.setdefault(\"pid\""))
 
         let installedData = try Data(contentsOf: hooksFile)
         let installedJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: installedData) as? [String: Any])

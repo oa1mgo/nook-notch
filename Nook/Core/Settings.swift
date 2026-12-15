@@ -101,6 +101,7 @@ enum AppSettings {
         nonisolated static let antigravityHooksEnabled = "antigravityHooksEnabled"
         nonisolated static let traeHooksEnabled = "traeHooksEnabled"
         nonisolated static let workBuddyHooksEnabled = "workBuddyHooksEnabled"
+        nonisolated static let minimaxHooksEnabled = "minimaxHooksEnabled"
         nonisolated static let debugLogEnabled = "debugLogEnabled"
     }
 
@@ -124,6 +125,7 @@ enum AppSettings {
             Keys.antigravityHooksEnabled: true,
             Keys.traeHooksEnabled: true,
             Keys.workBuddyHooksEnabled: true,
+            Keys.minimaxHooksEnabled: true,
             Keys.debugLogEnabled: false,
         ])
     }
@@ -400,6 +402,11 @@ enum AppSettings {
     nonisolated static var workBuddyHooksEnabled: Bool {
         get { defaults.bool(forKey: Keys.workBuddyHooksEnabled) }
         set { defaults.set(newValue, forKey: Keys.workBuddyHooksEnabled) }
+    }
+
+    nonisolated static var minimaxHooksEnabled: Bool {
+        get { defaults.bool(forKey: Keys.minimaxHooksEnabled) }
+        set { defaults.set(newValue, forKey: Keys.minimaxHooksEnabled) }
     }
 
     /// When true, internal log output is mirrored to

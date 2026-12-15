@@ -27,3 +27,35 @@ enum KeyboardTargetResolver {
         }
     }
 }
+
+/// Shared row ordering for the instances list.
+///
+/// `KeyboardTargetResolver` maps `keyboardSelectedIndex` to a row, so keyboard
+/// handling outside `SessionListView` must sort with the exact same rule.
+enum SessionListOrdering {
+    /// Priority: active (approval/processing/compacting) > waitingForInput > idle
+    /// Secondary sort: by last user message date (stable - doesn't change when
+    /// agent responds). Approval requests share priority with processing to
+    /// avoid layout shift.
+    static func sorted(_ instances: [SessionState]) -> [SessionState] {
+        instances.sorted { a, b in
+            let priorityA = priority(a.phase)
+            let priorityB = priority(b.phase)
+            if priorityA != priorityB {
+                return priorityA < priorityB
+            }
+            let dateA = a.lastUserMessageDate ?? a.lastActivity
+            let dateB = b.lastUserMessageDate ?? b.lastActivity
+            return dateA > dateB
+        }
+    }
+
+    /// Lower number = higher priority
+    static func priority(_ phase: SessionPhase) -> Int {
+        switch phase {
+        case .waitingForApproval, .waitingForTerminalApproval, .processing, .compacting: return 0
+        case .waitingForInput: return 1
+        case .idle, .ended: return 2
+        }
+    }
+}

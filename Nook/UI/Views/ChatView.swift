@@ -29,11 +29,6 @@ struct ChatView: View {
     @State private var isBottomVisible: Bool = true
     @State private var focusErrorMessage: String? = nil
 
-    /// `.app` bundle hosting a Codex / OpenCode session, resolved from the
-    /// process ancestry when the session is desktop-hosted (GUI processes
-    /// have no controlling tty). nil for CLI/TUI sessions.
-    @State private var desktopHostAppURL: URL? = nil
-
     @FocusState private var isInputFocused: Bool
 
     init(
@@ -64,7 +59,7 @@ struct ChatView: View {
         if initialSession.provider == .codex {
             cachedHistory = initialSession.chatItems
             alreadyLoaded = false
-        } else if initialSession.provider == .cursor || initialSession.provider == .antigravity || initialSession.provider == .trae || initialSession.provider == .workbuddy {
+        } else if initialSession.provider == .cursor || initialSession.provider == .antigravity || initialSession.provider == .trae || initialSession.provider == .workbuddy || initialSession.provider == .minimax {
             cachedHistory = initialSession.chatItems
             alreadyLoaded = true
         } else {
@@ -102,46 +97,12 @@ struct ChatView: View {
                     messageList
                 }
 
-                // Bottom bar — provider-agnostic precedence:
-                //   1. .waitingForInput  → opencode ask_user_question
-                //   2. .waitingForApproval with AskUserQuestion → Claude's
-                //      interactive tool prompt
-                //   3. .waitingForApproval with any other tool → permission
-                //      approve/deny bar
-                //   4. else → regular input bar
-                // Unifying cases 1 and 2 onto the same `interactivePromptBar`
-                // so the user sees one consistent "click to focus the
-                // terminal" UX across providers. The top banner that used
-                // to live above the message list for opencode case 1 is
-                // removed in favour of the bottom bar (which sits right
-                // next to the input and is harder to miss).
-                if let target = externalAgentOpenTarget {
-                    externalAgentOpenBar(target: target)
-                        .transition(.opacity)
-                } else if session.phase == .waitingForInput || session.phase.isWaitingForTerminalApproval {
-                    interactivePromptBar
-                        .transition(.asymmetric(
-                            insertion: .opacity.combined(with: .move(edge: .bottom)),
-                            removal: .opacity
-                        ))
-                } else if let tool = approvalTool {
-                    if ToolCallItem.kind(of: tool) == .askUserQuestion {
-                        interactivePromptBar
-                            .transition(.asymmetric(
-                                insertion: .opacity.combined(with: .move(edge: .bottom)),
-                                removal: .opacity
-                            ))
-                    } else {
-                        approvalBar(tool: tool)
-                            .transition(.asymmetric(
-                                insertion: .opacity.combined(with: .move(edge: .bottom)),
-                                removal: .opacity
-                            ))
-                    }
-                } else {
-                    inputBar
-                        .transition(.opacity)
-                }
+                // Bottom bar — driven by the resolved `PromptAction` only.
+                //   1. approval with a live channel → approve/deny bar
+                //   2. question with a live channel → question prompt bar
+                //   3. no live channel but a reachable host → unified Open bar
+                //   4. plain waiting → status text (no dead affordance)
+                bottomBar
             }
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: isWaitingForApproval)
@@ -171,20 +132,6 @@ struct ChatView: View {
             withAnimation(.easeOut(duration: 0.2)) {
                 isLoading = false
             }
-        }
-        .task(id: session.pid) {
-            desktopHostAppURL = nil
-            guard session.provider == .codex || session.provider == .opencode else { return }
-            guard let pid = session.pid else {
-                DebugLog.shared.write("[open-bar] provider=\(session.provider.rawValue) pid=nil canSend=\(canSendMessages)")
-                return
-            }
-            let needles = Self.desktopBundleNeedles(for: session.provider)
-            let url = await Task.detached(priority: .utility) {
-                Self.desktopHostAppURL(pid: pid, bundleNeedles: needles)
-            }.value
-            desktopHostAppURL = url
-            DebugLog.shared.write("[open-bar] provider=\(session.provider.rawValue) pid=\(pid) canSend=\(canSendMessages) host=\(url?.path ?? "nil")")
         }
         .onReceive(ChatHistoryManager.shared.$histories) { histories in
             // Update when count changes, last item differs, or content changes (e.g., tool status)
@@ -266,14 +213,6 @@ struct ChatView: View {
             guard let direction = notification.object as? ChatScrollDirection else { return }
             performKeyboardScroll(direction)
         }
-        .onReceive(viewModel.$keyboardReplyTrigger) { trigger in
-            guard trigger != nil,
-                  viewModel.contentType == .chat(session),
-                  session.phase == .waitingForInput,
-                  session.provider == .opencode else { return }
-            viewModel.notchOpen(reason: .notification)
-            viewModel.pushTo(.question(session))
-        }
     }
 
     // MARK: - Header
@@ -336,7 +275,7 @@ struct ChatView: View {
                 } else {
                     return "Message to \(name) via tmux... (⏎ send · ⌃F/⌃B scroll · ⌃G bottom)"
                 }
-            case .claude, .codex, .cursor, .antigravity, .trae, .workbuddy:
+            case .claude, .codex, .cursor, .antigravity, .trae, .workbuddy, .minimax:
                 return "Message to \(name)... (⏎ send · ⌃F/⌃B scroll · ⌃G bottom)"
             }
         } else {
@@ -346,7 +285,7 @@ struct ChatView: View {
                 // or the server API (started with --port). Surface both so
                 // users who don't tmux their agent know they have an option.
                 return "Run \(name) inside tmux or with --port to enable messaging"
-            case .claude, .codex, .cursor, .antigravity, .trae, .workbuddy:
+            case .claude, .codex, .cursor, .antigravity, .trae, .workbuddy, .minimax:
                 return "Open \(name) in tmux to enable messaging"
             }
         }
@@ -368,6 +307,8 @@ struct ChatView: View {
             return "Trae needs your input"
         case .workbuddy:
             return "WorkBuddy needs your input"
+        case .minimax:
+            return "MiniMax Code needs your input"
         }
     }
 
@@ -522,9 +463,9 @@ struct ChatView: View {
         case .claude, .codex, .cursor, .antigravity:
             // Other providers: tmux only
             return session.isInTmux && session.tty != nil
-        case .trae, .workbuddy:
-            // Trae / WorkBuddy expose no input API; use the "Open <app>"
-            // action instead.
+        case .trae, .workbuddy, .minimax:
+            // Trae / WorkBuddy / MiniMax Code expose no input API; use the
+            // "Open <app>" action instead.
             return false
         }
     }
@@ -566,51 +507,127 @@ struct ChatView: View {
         .zIndex(1) // Render above message list
     }
 
-    /// External desktop agents expose no message-input API, so the composer is
-    /// replaced by a single "Open <app>" action:
-    ///   - Trae / WorkBuddy are desktop-only (their hooks carry no tty).
-    ///   - Codex / OpenCode can run as CLI or desktop app: show the action only
-    ///     when the session is hosted by the desktop bundle
-    ///     (`desktopHostAppURL`) and has no tty/tmux/server-input path.
-    private var externalAgentOpenTarget: ExternalAgentOpenTarget? {
-        switch session.provider {
-        case .trae:
-            return ExternalAgentOpenTarget(appName: "Trae", bundleURL: nil)
-        case .workbuddy:
-            return ExternalAgentOpenTarget(appName: "WorkBuddy", bundleURL: nil)
-        case .codex, .opencode:
-            // Desktop-hosted sessions have no send path (no tmux/server), so
-            // the composer would be dead. CLI sessions keep their composer.
-            guard !canSendMessages, let url = desktopHostAppURL else { return nil }
-            return ExternalAgentOpenTarget(
-                appName: Self.bundleDisplayName(url) ?? session.provider.displayName,
-                bundleURL: url
-            )
-        case .claude, .cursor, .antigravity:
-            return nil
+    // MARK: - Bottom Bar
+
+    /// Single source of truth for what the waiting session offers.
+    private var promptAction: PromptAction {
+        sessionMonitor.resolvedAction(for: session)
+    }
+
+    @ViewBuilder
+    private var bottomBar: some View {
+        switch promptAction {
+        case .approvePermission:
+            if let tool = approvalTool, ToolCallItem.kind(of: tool) != .askUserQuestion {
+                approvalBar(tool: tool).transition(bottomTransition)
+            } else {
+                interactivePromptBar.transition(bottomTransition)
+            }
+        case .replyQuestion:
+            interactivePromptBar.transition(bottomTransition)
+        case .open:
+            if showsOpenBar, let destination = SessionOpener.live.destination(for: session) {
+                VStack(spacing: 0) {
+                    needsActionBanner
+                    openBar(destination)
+                }
+                .transition(.opacity)
+            } else {
+                // Claude / Cursor / Antigravity terminals keep their composer —
+                // the row-level Open decision must not swallow messaging.
+                inputBar.transition(.opacity)
+            }
+        case .none:
+            if showsOpenBar, let destination = SessionOpener.live.destination(for: session) {
+                // Plain waiting on a desktop-only agent: legacy "Open <App>"
+                // bar with no banner (spec §5.4.1).
+                openBar(destination).transition(.opacity)
+            } else if session.phase.isWaitingForInput
+                || session.phase.isWaitingForApproval
+                || session.phase.isWaitingForTerminalApproval {
+                waitingStatusBar.transition(.opacity)
+            } else {
+                inputBar.transition(.opacity)
+            }
         }
     }
 
-    private struct ExternalAgentOpenTarget {
-        let appName: String
-        /// Exact bundle to activate. nil = resolve by `appName` (Trae has CN /
-        /// international / SOLO builds and needs the name-based search).
-        let bundleURL: URL?
+    /// Composer replacement rule, unchanged from the pre-refactor behaviour
+    /// (spec §5.4): desktop-only agents always show the Open bar; Codex/OpenCode
+    /// only when desktop-hosted with no messaging path. Everything else keeps
+    /// the composer so tmux messaging never regresses.
+    private var showsOpenBar: Bool {
+        switch session.provider {
+        case .trae, .workbuddy, .minimax:
+            return true
+        case .codex, .opencode:
+            guard !canSendMessages else { return false }
+            if case .desktop = session.host { return true }
+            return false
+        case .claude, .cursor, .antigravity:
+            return false
+        }
     }
 
-    /// Bottom bar for an external desktop agent.
-    private func externalAgentOpenBar(target: ExternalAgentOpenTarget) -> some View {
-        let appName = target.appName
+    /// One-line context above the Open bar — without it the bar only says
+    /// "Open <App>" and never why the agent is blocked (spec §5.4.1).
+    private var needsActionBannerText: String? {
+        guard let meta = session.promptMeta else { return nil }
+        switch meta.kind {
+        case .permission:
+            guard let tool = meta.toolName, !tool.isEmpty else {
+                return "Waiting for approval"
+            }
+            return "Waiting for approval: \(tool)"
+        case .question:
+            return "Waiting for your answer"
+        }
+    }
+
+    @ViewBuilder
+    private var needsActionBanner: some View {
+        if let text = needsActionBannerText {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.bubble")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(TerminalColors.amber)
+                Text(text)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(primaryTextColor.opacity(0.7))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+        }
+    }
+
+    private var bottomTransition: AnyTransition {
+        .asymmetric(
+            insertion: .opacity.combined(with: .move(edge: .bottom)),
+            removal: .opacity
+        )
+    }
+
+    /// Unified Open bar for sessions whose hooks cannot answer inline:
+    /// terminal focus or desktop-app launch, resolved from the precomputed
+    /// host (never probes `ps` here).
+    private func openBar(_ destination: SessionOpenDestination) -> some View {
+        let label: String
+        switch destination {
+        case .app(let target): label = "Open \(target.appName)"
+        case .terminal: label = "Open Terminal"
+        }
         let tint = SessionLoadingStyle.tint(for: session.provider)
         return HStack(spacing: 8) {
             Spacer(minLength: 8)
 
             Button {
-                openExternalAgentApp(target)
+                open(destination)
             } label: {
                 HStack(spacing: 8) {
                     AgentIcon(provider: session.provider, size: 15, color: tint)
-                    Text("Open \(appName)")
+                    Text(label)
                         .font(.system(size: 12, weight: .medium))
                     Text("⌘O")
                         .font(.system(size: 10, weight: .medium))
@@ -636,117 +653,25 @@ struct ChatView: View {
         .zIndex(1)
     }
 
-    /// Opens the external agent app, activating an existing instance when one
-    /// is running. Desktop-hosted Codex / OpenCode sessions carry the exact
-    /// bundle; Trae / WorkBuddy resolve by name (CN / international / SOLO).
-    private func openExternalAgentApp(_ target: ExternalAgentOpenTarget) {
-        if let bundleURL = target.bundleURL {
-            openApplication(at: bundleURL)
-            return
+    /// Plain waiting without an inline channel or a reachable host: explain
+    /// where to respond instead of rendering a dead button.
+    private var waitingStatusBar: some View {
+        HStack(spacing: 8) {
+            Spacer(minLength: 8)
+            Text("Waiting for you in \(session.provider.displayName)")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(primaryTextColor.opacity(0.7))
+            Spacer(minLength: 8)
         }
-
-        let appName = target.appName
-        let fileManager = FileManager.default
-        let roots = ["/Applications", NSHomeDirectory() + "/Applications"]
-        let needle = appName.lowercased()
-
-        var candidates: [URL] = []
-        for root in roots {
-            guard let entries = try? fileManager.contentsOfDirectory(atPath: root) else { continue }
-            for entry in entries where entry.lowercased().hasSuffix(".app") && entry.lowercased().contains(needle) {
-                candidates.append(URL(fileURLWithPath: root).appendingPathComponent(entry))
-            }
-        }
-
-        func score(_ url: URL) -> Int {
-            let name = url.deletingPathExtension().lastPathComponent.lowercased()
-            if name == needle || name == "\(needle) cn" { return 0 }
-            if name.contains("solo") { return 2 }
-            return 1
-        }
-
-        candidates.sort { lhs, rhs in
-            let lhsScore = score(lhs)
-            let rhsScore = score(rhs)
-            if lhsScore != rhsScore { return lhsScore < rhsScore }
-            return lhs.lastPathComponent < rhs.lastPathComponent
-        }
-
-        if let appURL = candidates.first {
-            openApplication(at: appURL)
-            return
-        }
-
-        // Trae registers a URL scheme; use it when the app bundle isn't in the
-        // usual locations. WorkBuddy has no known scheme, so leave it alone.
-        if appName == "Trae", let url = URL(string: "trae://"), NSWorkspace.shared.open(url) {
-            viewModel.notchClose(restorePreviousApp: false)
-        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .zIndex(1)
     }
 
-    /// Activates an app and closes the notch only after it has taken focus, so
-    /// activation isn't handed back to whichever app was previously front.
-    private func openApplication(at appURL: URL) {
-        NSWorkspace.shared.openApplication(
-            at: appURL,
-            configuration: NSWorkspace.OpenConfiguration()
-        ) { _, error in
-            guard error == nil else { return }
-            DispatchQueue.main.async {
-                viewModel.notchClose(restorePreviousApp: false)
-            }
-        }
-    }
-
-    /// Walks the session's process ancestry and returns the outermost `.app`
-    /// bundle whose name matches the provider (e.g. Codex running inside
-    /// `ChatGPT.app`, or OpenCode's desktop app). CLI processes resolve to nil
-    /// because their ancestors (terminal / IDE) don't match the needles.
-    nonisolated private static func desktopHostAppURL(pid: Int, bundleNeedles: [String]) -> URL? {
-        let tree = ProcessTreeBuilder.shared.buildTree()
-        var current = pid
-        var depth = 0
-
-        while current > 1, depth < 20 {
-            guard let info = tree[current] else { break }
-            // Take the FIRST ".app/" so helper bundles resolve to their host
-            // app (ChatGPT Helper.app/... → ChatGPT.app).
-            if info.command.hasPrefix("/"), let range = info.command.range(of: ".app/") {
-                let bundlePath = String(info.command[..<range.lowerBound]) + ".app"
-                let name = URL(fileURLWithPath: bundlePath)
-                    .deletingPathExtension()
-                    .lastPathComponent
-                    .lowercased()
-                if bundleNeedles.contains(where: { name.contains($0) }) {
-                    return URL(fileURLWithPath: bundlePath)
-                }
-            }
-            current = info.ppid
-            depth += 1
-        }
-
-        return nil
-    }
-
-    /// App name for the "Open <app>" label (e.g. "ChatGPT", never
-    /// "ChatGPT.app").
-    nonisolated private static func bundleDisplayName(_ url: URL) -> String? {
-        if let name = Bundle(url: url)?
-            .object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
-           !name.isEmpty {
-            return name
-        }
-        let name = url.deletingPathExtension().lastPathComponent
-        return name.isEmpty ? nil : name
-    }
-
-    /// Bundle-name needles for providers that can run as a desktop app. Codex
-    /// ships inside OpenAI's app bundle, hence the extra "chatgpt" needle.
-    nonisolated private static func desktopBundleNeedles(for provider: SessionProvider) -> [String] {
-        switch provider {
-        case .opencode: return ["opencode"]
-        case .codex: return ["codex", "chatgpt"]
-        default: return []
+    private func open(_ destination: SessionOpenDestination) {
+        Task { @MainActor in
+            let opened = await SessionOpener.live.open(destination)
+            if opened { viewModel.notchClose(restorePreviousApp: false) }
         }
     }
 
@@ -942,7 +867,7 @@ struct ChatView: View {
             await sendToOpenCode(text)
         case .claude, .codex, .cursor, .antigravity:
             await sendToTmux(text)
-        case .trae, .workbuddy:
+        case .trae, .workbuddy, .minimax:
             // Desktop-only agents have no message-input API; the composer
             // never appears.
             break
@@ -1932,6 +1857,7 @@ struct ChatInteractivePromptBar: View {
         case .antigravity: return "Antigravity needs your input"
         case .trae: return "Trae needs your input"
         case .workbuddy: return "WorkBuddy needs your input"
+        case .minimax: return "MiniMax Code needs your input"
         }
     }
 
@@ -1947,6 +1873,7 @@ struct ChatInteractivePromptBar: View {
         case .antigravity: return "Antigravity"
         case .trae: return "Trae"
         case .workbuddy: return "WorkBuddy"
+        case .minimax: return "MiniMax Code"
         }
     }
 

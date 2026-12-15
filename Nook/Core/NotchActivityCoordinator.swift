@@ -19,6 +19,7 @@ enum NotchActivityType: Equatable {
     case antigravity // Antigravity is processing
     case trae        // Trae is processing
     case workbuddy   // WorkBuddy is processing
+    case minimax     // MiniMax Code is processing
     case none
 }
 

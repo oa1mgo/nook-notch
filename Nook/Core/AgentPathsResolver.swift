@@ -18,6 +18,8 @@ struct AgentPathsResolver {
             return traeDirectories.first ?? homeDir.appendingPathComponent(".trae")
         case .workbuddy:
             return homeDir.appendingPathComponent(".workbuddy")
+        case .minimax:
+            return homeDir.appendingPathComponent(".minimax")
         }
     }
 
@@ -38,6 +40,13 @@ struct AgentPathsResolver {
             .filter { FileManager.default.fileExists(atPath: $0.path) }
     }
 
+    /// MiniMax Code keeps its user-level config (including hooks) in
+    /// `~/.minimax`. Only directories that exist receive hook installs.
+    static var minimaxDirectories: [URL] {
+        [homeDir.appendingPathComponent(".minimax")]
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
     static func hooksDirectory(for provider: SessionProvider) -> URL {
         switch provider {
         case .claude:
@@ -54,6 +63,8 @@ struct AgentPathsResolver {
             return directory(for: .trae).appendingPathComponent("hooks")
         case .workbuddy:
             return directory(for: .workbuddy).appendingPathComponent("hooks")
+        case .minimax:
+            return directory(for: .minimax).appendingPathComponent("hooks")
         }
     }
 

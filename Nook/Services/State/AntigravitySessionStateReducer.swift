@@ -9,10 +9,10 @@ import Foundation
 
 struct AntigravitySessionStateReducer {
     enum Event: Sendable {
-        case sessionStart(cwd: String)
-        case processingStarted(cwd: String)
-        case waitingForInput(cwd: String)
-        case stop(cwd: String, terminationReason: String?, error: String?)
+        case sessionStart(cwd: String, pid: Int?)
+        case processingStarted(cwd: String, pid: Int?)
+        case waitingForInput(cwd: String, meta: PromptMeta, pid: Int?)
+        case stop(cwd: String, terminationReason: String?, error: String?, pid: Int?)
     }
 
     struct Result: Sendable {
@@ -35,22 +35,23 @@ struct AntigravitySessionStateReducer {
         }
 
         switch event {
-        case .sessionStart(let cwd):
-            return processSessionStart(existingSession: existingSession, sessionId: sessionId, cwd: cwd)
+        case .sessionStart(let cwd, let pid):
+            return processSessionStart(existingSession: existingSession, sessionId: sessionId, cwd: cwd, pid: pid)
 
-        case .processingStarted(let cwd):
-            return processProcessingStarted(existingSession: existingSession, sessionId: sessionId, cwd: cwd)
+        case .processingStarted(let cwd, let pid):
+            return processProcessingStarted(existingSession: existingSession, sessionId: sessionId, cwd: cwd, pid: pid)
 
-        case .waitingForInput(let cwd):
-            return processWaitingForInput(existingSession: existingSession, sessionId: sessionId, cwd: cwd)
+        case .waitingForInput(let cwd, let meta, let pid):
+            return processWaitingForInput(existingSession: existingSession, sessionId: sessionId, cwd: cwd, meta: meta, pid: pid)
 
-        case .stop(let cwd, let terminationReason, let error):
+        case .stop(let cwd, let terminationReason, let error, let pid):
             return processStop(
                 existingSession: existingSession,
                 sessionId: sessionId,
                 cwd: cwd,
                 terminationReason: terminationReason,
-                error: error
+                error: error,
+                pid: pid
             )
         }
     }
@@ -58,13 +59,15 @@ struct AntigravitySessionStateReducer {
     private nonisolated static func processSessionStart(
         existingSession: SessionState?,
         sessionId: String,
-        cwd: String
+        cwd: String,
+        pid: Int?
     ) -> Result {
         let isNewSession = existingSession == nil
         var session = resolvedAntigravitySession(
-            existingSession ?? createSession(sessionId: sessionId, cwd: cwd),
+            existingSession ?? createSession(sessionId: sessionId, cwd: cwd, pid: pid),
             cwd: cwd
         )
+        applyPid(pid, to: &session)
 
         session.lastActivity = Date()
         session.completionNotificationAt = nil
@@ -75,20 +78,22 @@ struct AntigravitySessionStateReducer {
         return Result(
             session: session,
             didCreateSession: isNewSession,
-            debugMessage: "[antigravity-lifecycle] sessionStart session=\(sessionId) cwd=\(session.cwd) phase=\(session.phase)"
+            debugMessage: "[antigravity-lifecycle] sessionStart session=\(sessionId) cwd=\(session.cwd) pid=\(pid.map(String.init) ?? "nil") phase=\(session.phase)"
         )
     }
 
     private nonisolated static func processProcessingStarted(
         existingSession: SessionState?,
         sessionId: String,
-        cwd: String
+        cwd: String,
+        pid: Int?
     ) -> Result {
         let isNewSession = existingSession == nil
         var session = resolvedAntigravitySession(
-            existingSession ?? createSession(sessionId: sessionId, cwd: cwd),
+            existingSession ?? createSession(sessionId: sessionId, cwd: cwd, pid: pid),
             cwd: cwd
         )
+        applyPid(pid, to: &session)
 
         session.lastActivity = Date()
         session.completionNotificationAt = nil
@@ -99,31 +104,32 @@ struct AntigravitySessionStateReducer {
         return Result(
             session: session,
             didCreateSession: isNewSession,
-            debugMessage: "[antigravity-lifecycle] processingStarted session=\(sessionId) cwd=\(session.cwd) phase=\(session.phase)"
+            debugMessage: "[antigravity-lifecycle] processingStarted session=\(sessionId) cwd=\(session.cwd) pid=\(pid.map(String.init) ?? "nil") phase=\(session.phase)"
         )
     }
 
     private nonisolated static func processWaitingForInput(
         existingSession: SessionState?,
         sessionId: String,
-        cwd: String
+        cwd: String,
+        meta: PromptMeta,
+        pid: Int?
     ) -> Result {
         let isNewSession = existingSession == nil
         var session = resolvedAntigravitySession(
-            existingSession ?? createSession(sessionId: sessionId, cwd: cwd),
+            existingSession ?? createSession(sessionId: sessionId, cwd: cwd, pid: pid),
             cwd: cwd
         )
+        applyPid(pid, to: &session)
 
         session.lastActivity = Date()
         session.completionNotificationAt = nil
-        if session.phase.canTransition(to: .waitingForInput) {
-            session.phase = .waitingForInput
-        }
+        _ = session.enterWaiting(.waitingForInput, meta: meta)
 
         return Result(
             session: session,
             didCreateSession: isNewSession,
-            debugMessage: "[antigravity-lifecycle] waitingForInput session=\(sessionId) cwd=\(session.cwd) phase=\(session.phase)"
+            debugMessage: "[antigravity-lifecycle] waitingForInput session=\(sessionId) cwd=\(session.cwd) pid=\(pid.map(String.init) ?? "nil") phase=\(session.phase) kind=\(meta.kind) tool=\(meta.toolName ?? "nil")"
         )
     }
 
@@ -132,13 +138,15 @@ struct AntigravitySessionStateReducer {
         sessionId: String,
         cwd: String,
         terminationReason: String?,
-        error: String?
+        error: String?,
+        pid: Int?
     ) -> Result {
         let isNewSession = existingSession == nil
         var session = resolvedAntigravitySession(
-            existingSession ?? createSession(sessionId: sessionId, cwd: cwd),
+            existingSession ?? createSession(sessionId: sessionId, cwd: cwd, pid: pid),
             cwd: cwd
         )
+        applyPid(pid, to: &session)
         let now = Date()
         let normalizedReason = terminationReason?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let hasError = normalizedReason == "ERROR" || !(error?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -157,14 +165,24 @@ struct AntigravitySessionStateReducer {
         )
     }
 
-    private nonisolated static func createSession(sessionId: String, cwd: String) -> SessionState {
+    private nonisolated static func createSession(sessionId: String, cwd: String, pid: Int?) -> SessionState {
         SessionState(
             sessionId: sessionId,
             provider: .antigravity,
             cwd: cwd,
             projectName: URL(fileURLWithPath: cwd).lastPathComponent,
+            pid: pid,
             phase: .idle
         )
+    }
+
+    /// Adopt the bridge-stamped pid. A pid change invalidates any host that was
+    /// resolved for the old process, so `SessionStore.publishState` re-detects.
+    private nonisolated static func applyPid(_ pid: Int?, to session: inout SessionState) {
+        guard let pid, session.pid != pid else { return }
+        session.pid = pid
+        session.host = nil
+        session.hostResolvedForPid = nil
     }
 
     private nonisolated static func resolvedAntigravitySession(_ session: SessionState, cwd: String? = nil) -> SessionState {
@@ -186,12 +204,16 @@ struct AntigravitySessionStateReducer {
             pid: session.pid,
             tty: session.tty,
             isInTmux: session.isInTmux,
+            host: session.host,
+            hostResolvedForPid: session.hostResolvedForPid,
             phase: session.phase,
+            promptMeta: session.promptMeta,
             chatItems: session.chatItems,
             toolTracker: session.toolTracker,
             subagentState: session.subagentState,
             conversationInfo: session.conversationInfo,
             needsClearReconciliation: session.needsClearReconciliation,
+            pendingQuestionContext: session.pendingQuestionContext,
             completionNotificationAt: session.completionNotificationAt,
             lastActivity: session.lastActivity,
             createdAt: session.createdAt

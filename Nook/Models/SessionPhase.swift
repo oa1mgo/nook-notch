@@ -134,6 +134,31 @@ extension PermissionContext: Equatable {
     }
 }
 
+/// Why a session is waiting for the user. Must be supplied by the ingress
+/// because permission and question can share the same phase (`waitingForInput`).
+enum PromptKind: Equatable, Sendable {
+    case permission
+    case question
+}
+
+/// Ephemeral metadata for the current waiting prompt.
+///
+/// Stored on `SessionState` rather than a connection layer: it describes what
+/// the user is being asked, not how the answer is delivered. `phase.didSet`
+/// clears it on every exit from a waiting phase; `enterWaiting` rewrites it on
+/// waiting→waiting transitions.
+struct PromptMeta: Equatable, Sendable {
+    let kind: PromptKind
+    let toolName: String?
+    let summary: String?
+
+    nonisolated init(kind: PromptKind, toolName: String? = nil, summary: String? = nil) {
+        self.kind = kind
+        self.toolName = toolName
+        self.summary = summary
+    }
+}
+
 /// Explicit session phases - the state machine
 enum SessionPhase: Sendable {
     /// Session is idle, waiting for user input or new activity
@@ -174,6 +199,8 @@ enum SessionPhase: Sendable {
         // Idle transitions
         case (.idle, .processing):
             return true
+        case (.idle, .waitingForInput):
+            return true  // Direct question/notification on idle session
         case (.idle, .waitingForApproval):
             return true  // Direct permission request on idle session
         case (.idle, .waitingForTerminalApproval):
@@ -196,6 +223,10 @@ enum SessionPhase: Sendable {
         // WaitingForInput transitions
         case (.waitingForInput, .processing):
             return true
+        case (.waitingForInput, .waitingForApproval):
+            return true  // Question resolved, next tool needs approval
+        case (.waitingForInput, .waitingForTerminalApproval):
+            return true  // Question resolved, next tool needs terminal approval
         case (.waitingForInput, .idle):
             return true  // Can become idle
         case (.waitingForInput, .compacting):
@@ -250,6 +281,13 @@ enum SessionPhase: Sendable {
         default:
             return false
         }
+    }
+
+    /// Whether this phase is any of the three waiting states.
+    ///
+    /// Used by `SessionState.phase.didSet` to clear `promptMeta` on exit.
+    nonisolated var isWaiting: Bool {
+        needsAttention
     }
 
     /// Whether this phase indicates active processing

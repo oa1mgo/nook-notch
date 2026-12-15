@@ -25,10 +25,36 @@ struct SessionState: Equatable, Identifiable, Sendable {
     var isInTmux: Bool
     var serverPort: Int?
 
+    /// Where this session actually lives (terminal vs desktop app).
+    ///
+    /// Precomputed by `SessionStore` off the main thread whenever `pid`
+    /// changes; UI reads it directly and never runs `ps` itself. `nil` means
+    /// not resolved yet (or no pid to resolve).
+    var host: SessionHost?
+
+    /// The pid `host` was resolved for, mirroring the `resolvedForPid` pattern
+    /// used by provider runtime metadata. A pid change invalidates `host`.
+    var hostResolvedForPid: Int?
+
     // MARK: - State Machine
 
-    /// Current phase in the session lifecycle
-    var phase: SessionPhase
+    /// Current phase in the session lifecycle.
+    ///
+    /// `didSet` is the single cleanup point for `promptMeta`: any transition
+    /// out of a waiting phase drops the prompt. Waiting→waiting transitions do
+    /// not fire it, so they must go through `enterWaiting(_:meta:)`.
+    var phase: SessionPhase {
+        didSet {
+            if !phase.isWaiting {
+                promptMeta = nil
+            }
+        }
+    }
+
+    /// What the current waiting prompt asks for (permission vs question) plus
+    /// display details. `nil` means the waiting state carries no prompt (e.g.
+    /// a plain turn completion), or that the session is not waiting.
+    var promptMeta: PromptMeta?
 
     // MARK: - Chat History
 
@@ -81,7 +107,10 @@ struct SessionState: Equatable, Identifiable, Sendable {
         tty: String? = nil,
         isInTmux: Bool = false,
         serverPort: Int? = nil,
+        host: SessionHost? = nil,
+        hostResolvedForPid: Int? = nil,
         phase: SessionPhase = .idle,
+        promptMeta: PromptMeta? = nil,
         chatItems: [ChatHistoryItem] = [],
         toolTracker: ToolTracker = ToolTracker(),
         subagentState: SubagentState = SubagentState(),
@@ -103,7 +132,10 @@ struct SessionState: Equatable, Identifiable, Sendable {
         self.tty = tty
         self.isInTmux = isInTmux
         self.serverPort = serverPort
+        self.host = host
+        self.hostResolvedForPid = hostResolvedForPid
         self.phase = phase
+        self.promptMeta = promptMeta
         self.chatItems = chatItems
         self.toolTracker = toolTracker
         self.subagentState = subagentState
@@ -113,6 +145,24 @@ struct SessionState: Equatable, Identifiable, Sendable {
         self.completionNotificationAt = completionNotificationAt
         self.lastActivity = lastActivity
         self.createdAt = createdAt
+    }
+
+    // MARK: - Waiting Transitions
+
+    /// Enter a waiting phase together with its prompt metadata.
+    ///
+    /// This is the only sanctioned way to enter a waiting state. `meta == nil`
+    /// is an explicit kindless waiting state and also clears stale metadata on
+    /// waiting→waiting transitions (e.g. approval → another approval).
+    ///
+    /// - Returns: `false` when the target is not a waiting phase or the
+    ///   transition is rejected by `SessionPhase.canTransition`.
+    @discardableResult
+    nonisolated mutating func enterWaiting(_ target: SessionPhase, meta: PromptMeta?) -> Bool {
+        guard target.isWaiting, phase.canTransition(to: target) else { return false }
+        phase = target
+        promptMeta = meta
+        return true
     }
 
     // MARK: - Derived Properties
@@ -206,6 +256,19 @@ struct SessionState: Equatable, Identifiable, Sendable {
     var canInteract: Bool {
         phase.needsAttention
     }
+}
+
+/// Where a session's agent process actually lives.
+///
+/// Resolved from the process ancestry, not from the provider name: the same
+/// provider can run in a terminal or inside its own desktop app.
+enum SessionHost: Equatable, Sendable {
+    /// No matching desktop-app ancestor: a tty / tmux process.
+    case terminal
+    /// Hosted by a desktop app (Trae, WorkBuddy, MiniMax Code, ChatGPT, …).
+    case desktop(bundleURL: URL?)
+    /// No pid or no detection knowledge for this provider.
+    case unknown
 }
 
 /// One-shot provider completion signal for UI affordances like sound/bounce.

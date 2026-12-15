@@ -13,23 +13,29 @@ enum AntigravityHookAdapter {
 
         switch envelope.normalizedEventName {
         case "sessionstart":
-            return .sessionStart(sessionId: envelope.sessionId, cwd: envelope.cwd)
+            return .sessionStart(sessionId: envelope.sessionId, cwd: envelope.cwd, pid: envelope.pid)
 
         case "pretooluse":
             if ToolKind.classify(envelope.toolName) == .askUserQuestion {
-                return .waitingForInput(sessionId: envelope.sessionId, cwd: envelope.cwd)
+                return .waitingForInput(
+                    sessionId: envelope.sessionId,
+                    cwd: envelope.cwd,
+                    meta: PromptMeta(kind: .question, toolName: envelope.toolName),
+                    pid: envelope.pid
+                )
             }
-            return .processingStarted(sessionId: envelope.sessionId, cwd: envelope.cwd)
+            return .processingStarted(sessionId: envelope.sessionId, cwd: envelope.cwd, pid: envelope.pid)
 
         case "preinvocation", "postinvocation", "posttooluse":
-            return .processingStarted(sessionId: envelope.sessionId, cwd: envelope.cwd)
+            return .processingStarted(sessionId: envelope.sessionId, cwd: envelope.cwd, pid: envelope.pid)
 
         case "stop":
             return .stop(
                 sessionId: envelope.sessionId,
                 cwd: envelope.cwd,
                 terminationReason: envelope.terminationReason,
-                error: envelope.errorSummary
+                error: envelope.errorSummary,
+                pid: envelope.pid
             )
 
         default:

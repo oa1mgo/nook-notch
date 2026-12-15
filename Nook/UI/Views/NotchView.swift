@@ -93,6 +93,7 @@ struct NotchView: View {
             case .antigravity: return .antigravity
             case .trae: return .trae
             case .workbuddy: return .workbuddy
+            case .minimax: return .minimax
             }
         }
     }
@@ -123,6 +124,9 @@ struct NotchView: View {
         }
         if sessionMonitor.instances.contains(where: { $0.provider == .workbuddy && ($0.phase == .processing || $0.phase == .compacting) }) {
             providers.append(.workbuddy)
+        }
+        if sessionMonitor.instances.contains(where: { $0.provider == .minimax && ($0.phase == .processing || $0.phase == .compacting) }) {
+            providers.append(.minimax)
         }
         return providers
     }
@@ -168,6 +172,9 @@ struct NotchView: View {
         if sessionMonitor.instances.contains(where: { $0.provider == .workbuddy && ($0.phase.isWaitingForApproval || $0.phase.isWaitingForTerminalApproval) }) {
             return .workbuddy
         }
+        if sessionMonitor.instances.contains(where: { $0.provider == .minimax && ($0.phase.isWaitingForApproval || $0.phase.isWaitingForTerminalApproval) }) {
+            return .minimax
+        }
         return nil
     }
 
@@ -211,7 +218,7 @@ struct NotchView: View {
 
         if activityCoordinator.expandingActivity.show {
             switch activityCoordinator.expandingActivity.type {
-            case .claude, .codex, .opencode, .cursor, .antigravity, .trae, .workbuddy:
+            case .claude, .codex, .opencode, .cursor, .antigravity, .trae, .workbuddy, .minimax:
                 return baseExpansion + permissionIndicatorWidth
             case .none:
                 break
@@ -334,6 +341,14 @@ struct NotchView: View {
         ) { _ in
             handleTogglePeek()
         }
+        // ⌃R has exactly one owner (spec §5.4): every opened page (menu /
+        // settings / chat / instances) routes through here, so instances-page
+        // state can never drift from the rest.
+        .onReceive(viewModel.$keyboardReplyTrigger) { trigger in
+            guard trigger != nil else { return }
+            viewModel.keyboardReplyTrigger = nil
+            handleReplyShortcut()
+        }
     }
 
     // MARK: - Notch Layout
@@ -342,7 +357,7 @@ struct NotchView: View {
         guard activityCoordinator.expandingActivity.show else { return false }
 
         switch activityCoordinator.expandingActivity.type {
-        case .claude, .codex, .opencode, .cursor, .antigravity, .trae, .workbuddy:
+        case .claude, .codex, .opencode, .cursor, .antigravity, .trae, .workbuddy, .minimax:
             return true
         case .none:
             return false
@@ -381,6 +396,8 @@ struct NotchView: View {
             return .trae
         case .workbuddy:
             return .workbuddy
+        case .minimax:
+            return .minimax
         case .claude, .none:
             return .claude
         }
@@ -406,6 +423,8 @@ struct NotchView: View {
             return .trae
         case .workbuddy:
             return .workbuddy
+        case .minimax:
+            return .minimax
         }
     }
 
@@ -418,10 +437,7 @@ struct NotchView: View {
     }
 
     private var showCompactQuestionChip: Bool {
-        viewModel.status != .opened &&
-        sessionMonitor.instances.contains {
-            $0.phase == .waitingForInput && $0.pendingQuestionContext != nil
-        }
+        viewModel.status != .opened && latestAnswerableQuestionSession() != nil
     }
 
     private var isCurrentlyViewingWaitingChat: Bool {
@@ -437,6 +453,78 @@ struct NotchView: View {
             return false
         }
         return current.sessionId == session.sessionId
+    }
+
+    /// Question-entry gate (spec §5.4): a session may open the question panel
+    /// only when it carries a `.question` prompt AND the live answer channel
+    /// is still connected (`pendingQuestionContext?.requestId != nil` for
+    /// OpenCode). Shared by the compact chip, auto-expand, and ⌃R so the four
+    /// entry points cannot drift. Plain waiting never qualifies.
+    private func canEnterQuestion(_ session: SessionState) -> Bool {
+        sessionMonitor.isAnswerableQuestion(session)
+    }
+
+    private func enterQuestionPanel(for session: SessionState) {
+        viewModel.notchOpen(reason: .notification)
+        viewModel.pushTo(.question(session))
+    }
+
+    private func latestAnswerableQuestionSession() -> SessionState? {
+        sessionMonitor.instances
+            .filter { canEnterQuestion($0) }
+            .max(by: { $0.lastActivity < $1.lastActivity })
+    }
+
+    /// ⌃R router (spec §5.4): reply inline when a live question channel
+    /// exists, otherwise open the agent host. Permission-only and plain
+    /// waiting prompts have no ⌃R action.
+    private func handleReplyShortcut() {
+        let rows = SessionListOrdering.sorted(sessionMonitor.instances)
+        // `keyboardSelectedIndex` indexes session rows only on the instances
+        // page; menu/settings pages reuse it for their own focused items.
+        let index = viewModel.keyboardSelectedIndex
+        let highlighted: SessionState? = {
+            guard viewModel.contentType == .instances, index >= 0, index < rows.count else { return nil }
+            return rows[index]
+        }()
+
+        let questionTargets = rows.filter { canEnterQuestion($0) }
+        if let target = KeyboardTargetResolver.resolve(from: questionTargets, highlighted: highlighted) {
+            if !isAlreadyShowingQuestion(for: target) {
+                enterQuestionPanel(for: target)
+            }
+            return
+        }
+
+        let openTargets = rows.filter { sessionMonitor.resolvedAction(for: $0) == .open }
+        if let target = KeyboardTargetResolver.resolve(from: openTargets, highlighted: highlighted),
+           let destination = SessionOpener.live.destination(for: target) {
+            openFromShortcut(target, destination: destination)
+            return
+        }
+
+        // No pending prompt at all: ⌃R on a highlighted desktop row is the
+        // keyboard equivalent of the persistent Open <App> row button.
+        // `.approvePermission` stays a no-op on purpose — permission rows must
+        // never be opened by ⌃R (spec §5.4), even on a desktop host.
+        guard let highlighted,
+              sessionMonitor.resolvedAction(for: highlighted) == .none,
+              let destination = SessionOpener.live.destination(for: highlighted),
+              case .app = destination else { return }
+        openFromShortcut(highlighted, destination: destination)
+    }
+
+    private func openFromShortcut(_ target: SessionState, destination: SessionOpenDestination) {
+        Task { @MainActor in
+            let opened = await SessionOpener.live.open(destination)
+            if opened {
+                viewModel.notchClose(restorePreviousApp: false)
+            } else {
+                DebugLog.shared.write(
+                    "[notch] reply-shortcut open failed sessionId=\(target.sessionId) destination=\(destination)"
+                )
+            }
+        }
     }
 
     private var hasArtworkThemeSource: Bool {
@@ -809,12 +897,8 @@ struct NotchView: View {
             CompactQuestionActivityView(
                 sessionMonitor: sessionMonitor,
                 onTap: {
-                    if let s = sessionMonitor.instances
-                        .filter({ $0.phase == .waitingForInput && $0.pendingQuestionContext != nil })
-                        .sorted(by: { $0.lastActivity > $1.lastActivity })
-                        .first {
-                        viewModel.notchOpen(reason: .notification)
-                        viewModel.pushTo(.question(s))
+                    if let s = latestAnswerableQuestionSession() {
+                        enterQuestionPanel(for: s)
                     }
                 }
             )
@@ -912,10 +996,11 @@ struct NotchView: View {
                                 case .antigravity: return .antigravity
                                 case .trae: return .trae
                                 case .workbuddy: return .workbuddy
+                                case .minimax: return .minimax
                                 case .claude, .none: return .claude
                                 }
                             }()
-                            PermissionIndicatorIcon(size: 16, color: SessionLoadingStyle.tint(for: pendingProvider))
+                            ApprovalAlertIcon(size: 16, color: SessionLoadingStyle.tint(for: pendingProvider))
                                 .padding(1)
                                 .matchedGeometryEffect(id: "status-indicator", in: activityNamespace, isSource: showHeaderAgentActivity)
                         }
@@ -1079,8 +1164,7 @@ struct NotchView: View {
                     sessionId: snapshot.sessionId,
                     initialSession: resolvedSession,
                     sessionMonitor: sessionMonitor,
-                    replyProvider: (try? QuestionReplyProviderRegistry.shared.provider(for: resolvedSession))
-                        ?? TerminalFallbackProvider(provider: resolvedSession.provider),
+                    replyProvider: try? QuestionReplyProviderRegistry.shared.provider(for: resolvedSession),
                     viewModel: viewModel,
                     onClose: { viewModel.navigateBack() }
                 )
@@ -1307,7 +1391,7 @@ struct NotchView: View {
         // Track synthetic completion notifications for providers that keep a
         // short completed marker in the active session list.
         let completionMarkerSessions = instances.filter {
-            ($0.provider == .cursor || $0.provider == .antigravity || $0.provider == .trae || $0.provider == .workbuddy) && $0.completionNotificationAt != nil
+            ($0.provider == .cursor || $0.provider == .antigravity || $0.provider == .trae || $0.provider == .workbuddy || $0.provider == .minimax) && $0.completionNotificationAt != nil
         }
         var currentCompletionMarkers: [String: Date] = [:]
         var newCompletionSessions: [SessionState] = []
@@ -1348,12 +1432,11 @@ struct NotchView: View {
             // AskUserQuestion context → open notch + push question panel.
             // Skip if the user is already looking at a waiting chat session.
             if let questionSession = newlyWaitingSessions
-                .filter({ $0.phase == .waitingForInput && $0.pendingQuestionContext != nil })
+                .filter({ canEnterQuestion($0) })
                 .max(by: { $0.lastActivity < $1.lastActivity }),
                 !isCurrentlyViewingWaitingChat,
                 !isAlreadyShowingQuestion(for: questionSession) {
-                viewModel.notchOpen(reason: .notification)
-                viewModel.pushTo(.question(questionSession))
+                enterQuestionPanel(for: questionSession)
             }
 
             // Schedule hiding the checkmark after 30 seconds

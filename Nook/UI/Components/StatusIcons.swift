@@ -241,7 +241,46 @@ struct StatusIcon: View {
 
 // MARK: - Compact Header Status Icons
 
-struct PermissionIndicatorIcon: View {
+/// Pixel-art "!" — a prompt that blocks the agent and needs an approval
+/// decision (permission / terminal approval). Kept separate from the
+/// question glyph so "waiting for your answer" and "waiting for approval"
+/// never read as the same state.
+struct ApprovalAlertIcon: View {
+    let size: CGFloat
+    let color: Color
+
+    init(size: CGFloat = 14, color: Color = TerminalColors.amber) {
+        self.size = size
+        self.color = color
+    }
+
+    private let pixels: [(CGFloat, CGFloat)] = [
+        (15, 3), (15, 7), (15, 11), (15, 15),
+        (15, 23),
+    ]
+
+    var body: some View {
+        Canvas { context, _ in
+            let scale = size / 30.0
+            let pixelSize: CGFloat = 4 * scale
+
+            for (x, y) in pixels {
+                let rect = CGRect(
+                    x: x * scale - pixelSize / 2,
+                    y: y * scale - pixelSize / 2,
+                    width: pixelSize,
+                    height: pixelSize
+                )
+                context.fill(Path(rect), with: .color(color))
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// Pixel-art "?" — the agent is waiting for the user's answer (question
+/// panel, compact question chip, and the generic "your turn" row state).
+struct QuestionIndicatorIcon: View {
     let size: CGFloat
     let color: Color
 

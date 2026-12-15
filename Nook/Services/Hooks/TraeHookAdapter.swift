@@ -20,18 +20,37 @@ enum TraeHookAdapter {
 
         case "pretooluse":
             if ToolKind.classify(envelope.toolName) == .askUserQuestion {
-                return .waitingForInput(sessionId: envelope.sessionId, cwd: envelope.cwd)
+                return .waitingForInput(
+                    sessionId: envelope.sessionId,
+                    cwd: envelope.cwd,
+                    meta: PromptMeta(kind: .question, toolName: envelope.toolName)
+                )
             }
             return .processingStarted(sessionId: envelope.sessionId, cwd: envelope.cwd)
 
         case "notification":
             // Trae reports awaiting-confirmation prompts through Notification.
             // Task-complete notifications are already covered by Stop.
+            // Questions and permissions share `waitingForInput`, so the kind
+            // must come from the notification type, not the phase.
             let type = envelope.notificationType?.lowercased() ?? ""
-            let isAwaitingConfirmation = ["等待确认", "需要确认", "approval", "permission", "confirm"]
-                .contains { type.contains($0) }
+            if type.contains("ask_user_question") {
+                return .waitingForInput(
+                    sessionId: envelope.sessionId,
+                    cwd: envelope.cwd,
+                    meta: PromptMeta(kind: .question)
+                )
+            }
+            let isAwaitingConfirmation = [
+                "等待确认", "需要确认",
+                "approval", "permission", "confirm",
+            ].contains { type.contains($0) }
             return isAwaitingConfirmation
-                ? .waitingForInput(sessionId: envelope.sessionId, cwd: envelope.cwd)
+                ? .waitingForInput(
+                    sessionId: envelope.sessionId,
+                    cwd: envelope.cwd,
+                    meta: PromptMeta(kind: .permission, toolName: envelope.toolName)
+                )
                 : nil
 
         case "stop":

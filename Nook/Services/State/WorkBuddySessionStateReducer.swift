@@ -11,7 +11,7 @@ struct WorkBuddySessionStateReducer {
     enum Event: Sendable {
         case sessionStart(cwd: String)
         case processingStarted(cwd: String)
-        case waitingForInput(cwd: String)
+        case waitingForInput(cwd: String, meta: PromptMeta)
         case stop(cwd: String, status: String?)
     }
 
@@ -41,8 +41,8 @@ struct WorkBuddySessionStateReducer {
         case .processingStarted(let cwd):
             return processProcessingStarted(existingSession: existingSession, sessionId: sessionId, cwd: cwd)
 
-        case .waitingForInput(let cwd):
-            return processWaitingForInput(existingSession: existingSession, sessionId: sessionId, cwd: cwd)
+        case .waitingForInput(let cwd, let meta):
+            return processWaitingForInput(existingSession: existingSession, sessionId: sessionId, cwd: cwd, meta: meta)
 
         case .stop(let cwd, let status):
             return processStop(existingSession: existingSession, sessionId: sessionId, cwd: cwd, status: status)
@@ -100,7 +100,8 @@ struct WorkBuddySessionStateReducer {
     private nonisolated static func processWaitingForInput(
         existingSession: SessionState?,
         sessionId: String,
-        cwd: String
+        cwd: String,
+        meta: PromptMeta
     ) -> Result {
         let isNewSession = existingSession == nil
         var session = resolvedWorkBuddySession(
@@ -110,14 +111,12 @@ struct WorkBuddySessionStateReducer {
 
         session.lastActivity = Date()
         session.completionNotificationAt = nil
-        if session.phase.canTransition(to: .waitingForInput) {
-            session.phase = .waitingForInput
-        }
+        _ = session.enterWaiting(.waitingForInput, meta: meta)
 
         return Result(
             session: session,
             didCreateSession: isNewSession,
-            debugMessage: "[workbuddy-lifecycle] waitingForInput session=\(sessionId) cwd=\(session.cwd) phase=\(session.phase)"
+            debugMessage: "[workbuddy-lifecycle] waitingForInput session=\(sessionId) cwd=\(session.cwd) phase=\(session.phase) kind=\(meta.kind) tool=\(meta.toolName ?? "nil")"
         )
     }
 
@@ -181,12 +180,16 @@ struct WorkBuddySessionStateReducer {
             pid: session.pid,
             tty: session.tty,
             isInTmux: session.isInTmux,
+            host: session.host,
+            hostResolvedForPid: session.hostResolvedForPid,
             phase: session.phase,
+            promptMeta: session.promptMeta,
             chatItems: session.chatItems,
             toolTracker: session.toolTracker,
             subagentState: session.subagentState,
             conversationInfo: session.conversationInfo,
             needsClearReconciliation: session.needsClearReconciliation,
+            pendingQuestionContext: session.pendingQuestionContext,
             completionNotificationAt: session.completionNotificationAt,
             lastActivity: session.lastActivity,
             createdAt: session.createdAt

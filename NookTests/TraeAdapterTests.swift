@@ -50,6 +50,47 @@ final class TraeAdapterTests: XCTestCase {
         XCTAssertNil(TraeHookAdapter.adapt(envelope))
     }
 
+    /// Trae asks user questions through a Notification (no PreToolUse fires),
+    /// with `notification_type == "ask_user_question"`. Captured from a real run.
+    func testAskUserQuestionNotificationEmitsWaitingForInput() throws {
+        let json = """
+        {
+          "origin": "trae",
+          "hook_event_name": "Notification",
+          "notification_type": "ask_user_question",
+          "message": "Agent is waiting for your answer",
+          "session_id": "trae-1",
+          "cwd": "/tmp/nook"
+        }
+        """
+
+        let envelope = try JSONDecoder().decode(TraeHookEnvelope.self, from: Data(json.utf8))
+        let event = try XCTUnwrap(TraeHookAdapter.adapt(envelope), "ask_user_question must not be dropped")
+        if case .waitingForInput(let sessionId, let cwd, let meta) = event {
+            XCTAssertEqual(sessionId, "trae-1")
+            XCTAssertEqual(cwd, "/tmp/nook")
+            XCTAssertEqual(meta.kind, .question)
+        } else {
+            XCTFail("Expected waitingForInput, got \(event)")
+        }
+    }
+
+    func testIdlePromptNotificationIsIgnored() throws {
+        let json = """
+        {
+          "origin": "trae",
+          "hook_event_name": "Notification",
+          "notification_type": "idle_prompt",
+          "message": "Agent has completed the task",
+          "session_id": "trae-1",
+          "cwd": "/tmp/nook"
+        }
+        """
+
+        let envelope = try JSONDecoder().decode(TraeHookEnvelope.self, from: Data(json.utf8))
+        XCTAssertNil(TraeHookAdapter.adapt(envelope), "Stop already covers completion")
+    }
+
     // MARK: - ChatItem & Hook Adaptation
 
     func testUserPromptSubmitEmitsStablePromptAndProcessing() throws {

@@ -53,6 +53,7 @@ Read by task, not front to back. Hard constraints and commit rules live in [`../
 |---|---|
 | [`2026-09-02-question-tool-notch-prompt-design.md`](specs/2026-09-02-question-tool-notch-prompt-design.md) | Question panel / reply path / QuestionReplyProvider |
 | [`2026-09-28-question-focus-select-and-key-hints-design.md`](specs/2026-09-28-question-focus-select-and-key-hints-design.md) | Single-select focus behavior / key hints |
+| [`2026-12-09-agent-permission-reply-and-open-action.md`](specs/2026-12-09-agent-permission-reply-and-open-action.md) | Permission/question waiting states, inline-reply capability, unified Open action |
 
 ### Peek (closed-state notification bar)
 
@@ -80,6 +81,7 @@ Read by task, not front to back. Hard constraints and commit rules live in [`../
 | [`2026-09-15-codex-direct-history.md`](debug/2026-09-15-codex-direct-history.md) | Codex direct history recovery |
 | [`2026-09-30-app-restart-chat-history-loss.md`](debug/2026-09-30-app-restart-chat-history-loss.md) | Chat history loss / event gap after app restart |
 | [`2026-10-23-opencode-lost-idle-stuck-processing.md`](debug/2026-10-23-opencode-lost-idle-stuck-processing.md) | opencode finished but stuck showing working |
+| [`2026-12-11-workbuddy-ask-not-hooked.md`](debug/2026-12-11-workbuddy-ask-not-hooked.md) | WorkBuddy AskUserQuestion never reaches Nook (client-side tool, no hook) |
 
 ## 4. Other
 
