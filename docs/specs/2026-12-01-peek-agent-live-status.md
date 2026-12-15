@@ -189,7 +189,14 @@ private var isLiveAgentPeek: Bool {
 
 **面板打开**：`peekNotificationView` 的 guard 是 `viewModel.status == .closed`（736），但 show 状态会残留。`onChange(of: viewModel.status)` 进入 `.opened` 时 → `hidePeek()` + 清 cursor（补丁，现状无此逻辑）。
 
-**vibe 模式边界（review D8）**：`usesClosedVibeMode = vibeGlowEnabled && status != .opened && isAnyProcessing`（556-557），此时音乐卡片与活跃 Agent 同时存在。⌃⌘K 的优先级从「music 优先」改为「**活跃 Agent 优先**，否则 music，否则 fallback `Agent ready`」；这是刻意变化（vibe 模式下现在能看到 Agent 详情）。
+**vibe 模式边界（review D8）**：`usesClosedVibeMode = vibeGlowEnabled && status != .opened && isAnyProcessing`（556-557），此时音乐卡片与活跃 Agent 同时存在。
+
+**2026-12-09 调整：播放中的音乐优先**（用户实测反馈）
+
+- 现象：音乐播放 + Agent 运行时按 ⌃⌘K，弹出的是 Agent live peek，而此刻被盖住的恰恰是音乐。
+- 规则改为：**播放中的音乐优先 → 活跃 Agent（轮播）→ fallback `Agent ready`**。没有音乐播放时才走 Agent 轮播。
+- 判定用 `musicManager.isVisible && playbackState.isPlaying`（暂停中的曲目不算「正在播放」）。
+- Agent live peek 与其轮播保持原逻辑，仅在无音乐播放时可达。
 
 ### 4.4 接口变更
 
@@ -212,7 +219,7 @@ func updateLiveAgentPeek(message: String, provider: SessionProvider?)
 
 1. `isLiveAgentPeek` → 取 `next(in:cursor:)`；有值 → `showPeek(type: .agentStatus, message: liveLabel(target), icon: "cpu", duration: 3, persistent: false, provider: target.provider)` 并 **cursor = 新目标 sessionId**；无值 → `hidePeek()` + 清 cursor
 2. 非 live peek 显示中 → `hidePeek()`（现状）
-3. 未显示 → `current(in:cursor: nil)` 有值 → 同上唤出 live peek 并 **cursor = 目标 sessionId**（review D2：首次必须落 cursor，否则永远轮换不起来）；否则 `musicManager.isVisible` → `showMusicPeek()`；否则 fallback `showAgentStatusPeek()`（现状文案 `Agent ready`，2s）
+3. 未显示 → **正在播放音乐**（`isVisible && isPlaying`）→ `showMusicPeek()`；否则 `current(in:cursor: nil)` 有值 → 唤出 live peek 并 **cursor = 目标 sessionId**（review D2：首次必须落 cursor，否则永远轮换不起来）；否则 fallback `showAgentStatusPeek()`（现状文案 `Agent ready`，2s）
 
 > `handleTogglePeek` 的 1/2/3 分支互斥，music / fallback 分支**不需要**再加 `isLiveAgentPeek` guard（review-2 的冗余项）；抑制 guard 只加在 `handleTrackChange` 与 `showAgentCompletionPeek`。
 

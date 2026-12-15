@@ -1755,19 +1755,21 @@ struct NotchView: View {
             return
         }
 
-        // Active agents take priority over music when opening the peek.
+        // Playing music takes priority: the track is what gets covered while
+        // an agent works, so the peek surfaces it first.
+        if musicManager.isVisible, musicManager.playbackState.isPlaying {
+            showMusicPeek()
+            return
+        }
+
+        // No music playing: fall back to the live agent peek (with rotation
+        // when several agents are active).
         if let target = PeekStatusResolver.current(in: sessionMonitor.instances, cursor: nil) {
             showLiveAgentPeek(for: target.session)
             return
         }
 
-        // Surface whichever side is currently hidden: the music track is
-        // covered while an agent works, otherwise show agent status.
-        if musicManager.isVisible {
-            showMusicPeek()
-        } else {
-            showAgentStatusPeek()
-        }
+        showAgentStatusPeek()
     }
 
     private func showLiveAgentPeek(for session: SessionState) {
