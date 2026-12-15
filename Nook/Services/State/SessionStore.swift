@@ -115,6 +115,20 @@ actor SessionStore {
     /// signal — keep it generous.
     private let opencodeExtendedQuietExpirationSeconds: TimeInterval = 600
 
+    /// Providers whose only end-of-turn signal is a `Stop` hook: no heartbeat
+    /// stream, no transcript/status file we can poll (`MiniMaxHookAdapter`,
+    /// `TraeHookAdapter`, `WorkBuddyHookAdapter`, `AntigravityHookAdapter`,
+    /// `CursorHookAdapter`). When that hook is lost — the turn died inside the
+    /// app (MiniMax 429 `usage_limit` arms an in-app quota auto-resume and only
+    /// emits a SessionStart), the user quit mid-turn, or the socket dropped —
+    /// the session would stay active forever. Bound them with a quiet window.
+    /// See docs/debug/2026-12-15-minimax-missed-terminal-event-stuck-processing.md.
+    private static let quietExpiryHookProviders: Set<SessionProvider> = [
+        .antigravity, .trae, .workbuddy, .minimax, .cursor,
+    ]
+    private let hookOnlyActiveQuietExpirationSeconds: TimeInterval = 180
+    private let hookOnlyRunningToolQuietExpirationSeconds: TimeInterval = 600
+
     /// BlockOrdering keys for chat items (from unified ChatItemUpdate path).
     /// Item IDs are only unique within a session. Each session owns its
     /// ordering metadata so removal and conversation resets stay isolated.
@@ -3256,6 +3270,28 @@ actor SessionStore {
                     var updatedSession = session
                     Self.logger.info("opencode session \(sessionId.prefix(8), privacy: .public) active state expired after \(Int(quietDuration), privacy: .public)s quiet; marking idle")
                     writeDebugLogAsync("[opencode-lifecycle] activeQuietExpired session=\(sessionId) quietSeconds=\(Int(quietDuration)) limitSeconds=\(Int(quietLimit)) phase=\(String(describing: session.phase))")
+                    updatedSession.phase = .idle
+                    updatedSession.completionNotificationAt = nil
+                    interruptStalledTools(in: &updatedSession, includeWaitingForApproval: true)
+                    updatedSession.toolTracker.inProgress.removeAll()
+                    sessions[sessionId] = updatedSession
+                    stateChanged = true
+                    continue
+                }
+            }
+
+            if Self.quietExpiryHookProviders.contains(session.provider),
+               session.phase.isActive {
+                let quietDuration = now.timeIntervalSince(session.lastActivity)
+                let extended = hasRunningTools(in: session) || !session.toolTracker.inProgress.isEmpty
+                let quietLimit = extended
+                    ? hookOnlyRunningToolQuietExpirationSeconds
+                    : hookOnlyActiveQuietExpirationSeconds
+
+                if quietDuration > quietLimit {
+                    var updatedSession = session
+                    Self.logger.info("\(session.provider.rawValue, privacy: .public) session \(sessionId.prefix(8), privacy: .public) active state expired after \(Int(quietDuration), privacy: .public)s quiet; marking idle")
+                    writeDebugLogAsync("[\(session.provider.rawValue)-lifecycle] activeQuietExpired session=\(sessionId) quietSeconds=\(Int(quietDuration)) limitSeconds=\(Int(quietLimit)) phase=\(String(describing: session.phase))")
                     updatedSession.phase = .idle
                     updatedSession.completionNotificationAt = nil
                     interruptStalledTools(in: &updatedSession, includeWaitingForApproval: true)

@@ -82,6 +82,7 @@ Read by task, not front to back. Hard constraints and commit rules live in [`../
 | [`2026-09-30-app-restart-chat-history-loss.md`](debug/2026-09-30-app-restart-chat-history-loss.md) | Chat history loss / event gap after app restart |
 | [`2026-10-23-opencode-lost-idle-stuck-processing.md`](debug/2026-10-23-opencode-lost-idle-stuck-processing.md) | opencode finished but stuck showing working |
 | [`2026-12-11-workbuddy-ask-not-hooked.md`](debug/2026-12-11-workbuddy-ask-not-hooked.md) | WorkBuddy AskUserQuestion never reaches Nook (client-side tool, no hook) |
+| [`2026-12-15-minimax-missed-terminal-event-stuck-processing.md`](debug/2026-12-15-minimax-missed-terminal-event-stuck-processing.md) | MiniMax hit usage_limit and Nook showed working for ~12 min; quiet-expiry fallback now covers all hook-only providers |
 
 ## 4. Other
 
