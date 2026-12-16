@@ -65,6 +65,8 @@ Before changing opencode adapter: read the v1.17 compatibility matrix. The PRIMA
 
 **Version caveat**: the matrix's detailed verification covers opencode v1.15.13 / v1.17.x. v1.18+ has a measured subset only (event frequencies from `/tmp/nook-debug.log` + the `session.idle` loss gap, 2026-10-23). Event names/payloads may still drift — re-run the spec's "复测方法" section before trusting it on newer versions.
 
+**opencode 2.x is fully disconnected (measured 2.5.1, 2026-12-16)**: the plugin module contract changed (`default` must be `{ id, setup }`, not the v1 `server()` function), so `~/.config/opencode/plugins/nook` fails to load and Nook receives **zero** events. The whole event vocabulary was also renamed (`session.idle` → `session.execution.succeeded`, `message.part.*` → `session.text.*` / `session.tool.*`). See "opencode 2.x 实测" in the matrix before touching anything opencode-related.
+
 ## 4. Progress Tracking (Critical)
 
 Single PROGRESS.md in the project root. Not a per-commit ritual. Use the `/progressing` skill (source: `wuruofan/agent-skills`, installed at `~/.agents/skills/progressing` — replaces the old `progress-*` suite). Pick the right action by context:

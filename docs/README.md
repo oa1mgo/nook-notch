@@ -43,7 +43,7 @@ Read by task, not front to back. Hard constraints and commit rules live in [`../
 
 | Doc | When to read |
 |---|---|
-| [`2026-06-17-opencode-v1.17-compatibility-matrix.md`](specs/2026-06-17-opencode-v1.17-compatibility-matrix.md) | opencode adapter / plugin changes (see AGENTS.md §3.3 version caveat) |
+| [`2026-06-17-opencode-v1.17-compatibility-matrix.md`](specs/2026-06-17-opencode-v1.17-compatibility-matrix.md) | opencode adapter / plugin changes (see AGENTS.md §3.3 version caveat) — **2.x 断链实测**见文末专节 |
 | [`2026-07-10-opencode-permission-handling.md`](specs/2026-07-10-opencode-permission-handling.md) | permission.asked/replied flow, approval bar, auto-expand |
 | [`2026-08-09-opencode-server-api-input.md`](specs/2026-08-09-opencode-server-api-input.md) | User-input path (server API vs tmux send-keys) |
 | [`2026-08-13-opencode-multi-instance-pid-isolation.md`](specs/2026-08-13-opencode-multi-instance-pid-isolation.md) | Multi-instance pid/port/command-socket mapping |
