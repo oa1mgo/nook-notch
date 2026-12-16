@@ -76,7 +76,9 @@ final class SessionStoreHookOnlyQuietExpiryTests: XCTestCase {
         XCTAssertEqual(expired?.phase, .idle)
     }
 
-    /// 有工具在跑时不按 180s 回收，600s 才回收，并打断残留的 running 工具。
+    /// 有工具在跑时不按 180s 回收：hook-only provider 在 Pre/PostToolUse 之间
+    /// 没有任何心跳，工具在跑本身就是活性证据，长 build 不能被误判；只在
+    /// 1800s 才做最后兜底，并打断残留的 running 工具。
     func testRunningToolGetsLongerQuietWindow() async {
         let store = SessionStore.shared
         await store.resetForTesting()
@@ -97,7 +99,12 @@ final class SessionStoreHookOnlyQuietExpiryTests: XCTestCase {
         let stillRunning = await store.session(for: "mm-tool")
         XCTAssertEqual(stillRunning?.phase, .processing, "running tool must not expire at 180s")
 
-        await store.setLastActivityForTesting(sessionId: "mm-tool", secondsAgo: 700)
+        await store.setLastActivityForTesting(sessionId: "mm-tool", secondsAgo: 1700)
+        await store.recheckAllSessionsForTesting()
+        let longBuild = await store.session(for: "mm-tool")
+        XCTAssertEqual(longBuild?.phase, .processing, "a 28-min build must still count as alive")
+
+        await store.setLastActivityForTesting(sessionId: "mm-tool", secondsAgo: 1900)
         await store.recheckAllSessionsForTesting()
         let expired = await store.session(for: "mm-tool")
         XCTAssertEqual(expired?.phase, .idle)

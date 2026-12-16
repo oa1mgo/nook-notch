@@ -51,7 +51,10 @@ MiniMax 运行时日志同一时刻记录了失败原因：
 （`.antigravity` / `.trae` / `.workbuddy` / `.minimax` / `.cursor`）：
 
 - 无运行中工具：静默 > 180s → `.idle`
-- 有运行中工具（chat item `running`/`waitingForApproval` 或 `toolTracker.inProgress` 非空）：静默 > 600s → `.idle`
+- 有运行中工具（chat item `running`/`waitingForApproval` 或 `toolTracker.inProgress` 非空）：静默 > 1800s → `.idle`
+  （工具在跑是活性正证据；hook-only provider 在 Pre/PostToolUse 之间**零事件**，用 opencode 的 600s
+  会把 10 分钟以上的 build 误判成 idle 并把工具标 interrupted，随后 PostToolUse 到达还会留下假的
+  interrupted 行。1800s 只作为最后兜底。）
 - `.waitingForInput` / 审批提示**不自动过期**（用户的决策点）
 - 过期时：`.idle`、清 `completionNotificationAt`（不响完成音）、停滞工具标 `.interrupted`、清 `toolTracker.inProgress`
 
@@ -65,7 +68,7 @@ Antigravity 有 `PreInvocation`/`PostInvocation` 心跳，180s 只会更保守�
 ## 验证方法
 
 1. 单元测试 `NookTests/SessionStoreHookOnlyQuietExpiryTests.swift`：5 个 hook-only provider 逐个过期、
-   180s 边界、工具在跑的 600s 窗口、等待态不过期。
+   180s 边界、工具在跑的 1800s 窗口、等待态不过期。
 2. 现场复现：MiniMax 跑到额度耗尽 → 约 180s 后 Nook 应变 `.idle`，日志出现
    `[minimax-lifecycle] activeQuietExpired session=... quietSeconds=... limitSeconds=180`。
 3. 配额恢复后 MiniMax 继续跑工具时，`PreToolUse` 会重新把 phase 拉回 `.processing`；正常收尾的 `Stop` 仍会响完成音。

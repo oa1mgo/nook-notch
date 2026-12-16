@@ -127,7 +127,11 @@ actor SessionStore {
         .antigravity, .trae, .workbuddy, .minimax, .cursor,
     ]
     private let hookOnlyActiveQuietExpirationSeconds: TimeInterval = 180
-    private let hookOnlyRunningToolQuietExpirationSeconds: TimeInterval = 600
+    /// A tool in flight is positive evidence of liveness, and these providers
+    /// emit nothing between PreToolUse and PostToolUse — so a long build must
+    /// not be cut off. Kept generous (30 min) purely as a last resort; opencode
+    /// can use 600s here only because its event stream keeps heart-beating.
+    private let hookOnlyRunningToolQuietExpirationSeconds: TimeInterval = 1800
 
     /// BlockOrdering keys for chat items (from unified ChatItemUpdate path).
     /// Item IDs are only unique within a session. Each session owns its
