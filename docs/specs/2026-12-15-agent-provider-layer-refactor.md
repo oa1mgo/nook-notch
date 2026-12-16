@@ -37,6 +37,14 @@
 - 不引入新的等待态超时，不改变用户决策点的产品语义。
 - 不改变 `ChatItemUpdate` 的 provider-normalized content 契约。
 
+### 1.4 与 opencode 2.x 迁移的关系
+
+opencode 走插件通道，不属于 `HookLifecycleMachine`（见 1.2 第二行），本 spec 对它的改动只有 `SessionLivenessPolicy` 与 `ProviderProfile`。两者边界必须写清：
+
+- **2.x 断链是独立事项**（2026-12-16 实测 2.5.1：插件加载失败 + 事件词表整体重命名，Nook 零事件），**不在本 spec 范围**。事实与复测方法见 [`2026-06-17-opencode-v1.17-compatibility-matrix.md`](2026-06-17-opencode-v1.17-compatibility-matrix.md) 的「opencode 2.x 实测」。
+- 2.x 迁移的既定落点是**在插件层把新词表翻译回 1.x 的 13 个事件名**，因此 `OpencodeHookAdapter` 及以下保持不变 → 本 spec §8 契约矩阵的 opencode 列继续有效。
+- **顺序约束**：§8 的 opencode 列必须在 1.x 上跑（本机当前只有 2.5.1；要跑需装 1.19.6 或用 fixture 回放）。若 2.x 迁移最终改为 Swift 侧认双词表，§8 需补一组 2.x 场景 —— 记为开放风险。
+
 ## 2. 目标架构
 
 ```text
@@ -432,6 +440,7 @@ Phase 3 退出条件必须是可搜索验证的：`rg -n "cursorStopped|traeStop
 - Store 测试覆盖 session 创建、注册、回放、provider mismatch。
 - Runtime/ingress 测试覆盖 FIFO 和批次顺序。
 - 至少保留现有 provider adapter fixture 测试，不把专有 wire 行为交给通用 projector 测试。
+- opencode 列的运行前提见 §1.4：词表翻译留在插件层时，Swift 侧只会看到 1.x 的 13 个事件名。
 
 ## 9. 新增 agent 准入清单
 
