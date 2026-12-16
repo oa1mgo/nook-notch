@@ -30,6 +30,7 @@ Read by task, not front to back. Hard constraints and commit rules live in [`../
 | [`2026-06-16-clause-chatitem-adapter-design.md`](specs/2026-06-16-clause-chatitem-adapter-design.md) | Claude ChatItem adapter internals |
 | [`2026-06-16-claude-adapter-completeness-fix.md`](specs/2026-06-16-claude-adapter-completeness-fix.md) | AskUserQuestion / error-state adapter completeness |
 | [`2026-09-29-session-list-reply-shortcut-target-design.md`](specs/2026-09-29-session-list-reply-shortcut-target-design.md) | Session list ⌃R single-pending jump |
+| [`2026-12-15-agent-provider-layer-refactor.md`](specs/2026-12-15-agent-provider-layer-refactor.md) | **Before adding any new agent provider** — shared lifecycle machine, chat-item projector, liveness policy table |
 
 ### Picker & panel height
 
