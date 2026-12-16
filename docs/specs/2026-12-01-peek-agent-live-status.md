@@ -139,7 +139,7 @@ tool 动词映射（未命中回退 `Running <name>`，name 截断到 **12** 字
 [AgentIcon 12pt] +2   Running command
 ```
 
-- 主图标 `AgentIcon(provider:size:12,color:.white)`
+- 主图标 `AgentIcon(provider:size:12,color:SessionLoadingStyle.tint(for: provider))`，与 header、会话列表共用 provider 色
 - `activeCount > 1` 时图标右侧 9pt `.white.opacity(0.45)` 显示 `+\(activeCount - 1)`
 - 文案 11pt medium，**尾截断**；`+N` 与图标固定宽度、永不截断（宽度预算：`closedContentWidth` 185-230pt，去掉 padding/图标/+N 后文案约 128-170pt）
 - 多 Agent 时每 2s 自动轮播，轮完一圈后自动收回（2026-12-07，见下方决策）

@@ -1544,7 +1544,11 @@ struct NotchView: View {
         let additionalAgentCount = activeAgentCountBeyondPrimary(for: peek)
         return HStack(spacing: 6) {
             if let provider = peek.provider {
-                AgentIcon(provider: provider, size: 12, color: .white)
+                AgentIcon(
+                    provider: provider,
+                    size: 12,
+                    color: SessionLoadingStyle.tint(for: provider)
+                )
                 if additionalAgentCount > 0 {
                     Text("+\(additionalAgentCount)")
                         .font(.system(size: 9, weight: .medium))
