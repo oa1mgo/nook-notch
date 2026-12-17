@@ -41,9 +41,10 @@
 
 opencode 走插件通道，不属于 `HookLifecycleMachine`（见 1.2 第二行），本 spec 对它的改动只有 `SessionLivenessPolicy` 与 `ProviderProfile`。两者边界必须写清：
 
-- **2.x 断链是独立事项**（2026-12-16 实测 2.5.1：插件加载失败 + 事件词表整体重命名，Nook 零事件），**不在本 spec 范围**。事实与复测方法见 [`2026-06-17-opencode-v1.17-compatibility-matrix.md`](2026-06-17-opencode-v1.17-compatibility-matrix.md) 的「opencode 2.x 实测」。
-- 2.x 迁移的既定落点是**在插件层把新词表翻译回 1.x 的 13 个事件名**，因此 `OpencodeHookAdapter` 及以下保持不变 → 本 spec §8 契约矩阵的 opencode 列继续有效。
-- **顺序约束**：§8 的 opencode 列必须在 1.x 上跑（本机当前只有 2.5.1；要跑需装 1.19.6 或用 fixture 回放）。若 2.x 迁移最终改为 Swift 侧认双词表，§8 需补一组 2.x 场景 —— 记为开放风险。
+- **2.x 是独立兼容工作流，不是本 spec 的实现阶段**（2026-12-16 实测 2.5.1：原插件加载失败 + 事件词表整体重命名，Nook 零事件）。完整契约见 [`2026-06-17-opencode-v1.17-compatibility-matrix.md`](2026-06-17-opencode-v1.17-compatibility-matrix.md) 的「2.x → 1.x 兼容契约」。
+- 兼容层主要由插件完成词表和 payload 翻译，但 **Swift 侧必须允许三类最小增补**：`opencode.execution.failed/interrupted` 的终态语义、command-socket-only 时通过 command socket 发送 prompt、以及 capability 标记（禁止 2.x session 参加 4096–4098 serverPort probe/fallback）。不能再声称 `OpencodeHookAdapter` 及以下完全零改动。
+- **支持口径**：双形态插件只在 1.18.29–1.19.6 与目标 2.5.1 上承诺支持；v1.15.13 / v1.17.x 只作为历史行为证据，不再作为新插件加载目标。
+- **顺序约束**：§8 的 1.x opencode 列必须在 1.18.29–1.19.6 上跑（或使用等价 fixture）；2.x 兼容另建 golden fixture + 2.5.1 端到端验收。2.x 未完成前，不得用 1.x 契约通过来声称 2.x 已兼容。
 
 ## 2. 目标架构
 
@@ -383,9 +384,9 @@ extension SessionProvider {
 
 | 阶段 | 范围 | 退出条件 |
 |---|---|---|
-| 0 | 建立 provider × scenario 契约矩阵，不改生产行为 | 关键行为在现有代码上可重复验证 |
+| 0 | 建立 provider × scenario 契约矩阵，不改生产行为 | 1.x/通用 provider 关键行为在现有代码可重复验证；2.x 由独立兼容工作流的 golden fixture 验证，不在本阶段承诺 |
 | 1 | `SessionLivenessPolicy` + 单一 `recheckAllSessions()`；先使用中心化临时 liveness 配置 | 全量测试绿；每个静默阈值、求值顺序和收尾效果只出现在策略表；事件侧 sync / late-event guard 不移位 |
-| 2 | 引入 `HookLifecycleContext` / `HookLifecycleEvent` / `StopOutcome`；5 个 hook adapter 和 Runtime mapper 改产新事件；Store 做临时 provider 分派与 outcome → 旧 reducer Event 反向映射；旧 21 个 case 保留为无生产者死代码 | 5 个 hook-only provider 行为矩阵不变；Claude/Codex/OpenCode 通道零改动；ingress FIFO / 批次顺序全绿 |
+| 2 | 引入 `HookLifecycleContext` / `HookLifecycleEvent` / `StopOutcome`；5 个 hook adapter 和 Runtime mapper 改产新事件；Store 做临时 provider 分派与 outcome → 旧 reducer Event 反向映射；旧 21 个 case 保留为无生产者死代码 | 5 个 hook-only provider 行为矩阵不变；本阶段对 Claude/Codex/OpenCode 的现有 1.x 通道零改动（2.x 增补走独立兼容工作流）；ingress FIFO / 批次顺序全绿 |
 | 3 | `HookLifecycleMachine` 接收 5 个 hook-only provider；删除 5 个 reducer / 5 个 `apply*Lifecycle` 包装 / 21 个旧 case 及其 description 分支与 `process*` 分派；迁移直接引用 reducer 的测试 | 契约矩阵全绿；全仓不再引用 `*SessionStateReducer`；无 `case .trae` 类 lifecycle switch |
 | 4 | `ChatItemProjector` 收口 Trae / WorkBuddy / MiniMax，删除 3 个近同 adapter | ChatItem contract test 覆盖 §8 第 11 条 + 现有 adapter fixture 全绿 |
 | 5 | `ProviderProfile` 注册表 + UI / installer / settings / liveness 收口 | 全仓 `switch provider` 只保留在专有通道、中心化 profile 构造点和声明式能力判断；profile 完整性测试通过 |
@@ -433,6 +434,12 @@ Phase 3 退出条件必须是可搜索验证的：`rg -n "cursorStopped|traeStop
 11. ChatItem ID 稳定、tool pair 配对、错误状态、ordering 和 provider 归属。
 12. lifecycle 事件先于 session 存在：首条即 `stop` / `processingStarted` / `waitingForInput` / `sessionStart` 时创建 session、回放注册前内容并 track `Session Started`；Cursor `sessionClosed` 到达不存在的 session 时忽略且不创建、不 track。
 13. `.ended` 防御性删除分支、Codex idle 600s 回收、process-exit 与 quiet / fast-evidence 的命中优先级。
+14. opencode 2.x 翻译 golden fixture：每个 2.x source event 产生矩阵规定的一到多条兼容事件，且顺序稳定。
+15. 2.x `session.inbox.enqueued` 产生 user prompt，`session.renamed` 更新 title，`session.step.ended(finish=stop)` 触发 assistant final flush。
+16. 2.x `session.execution.failed/interrupted` 产生 failed/interrupted 终态，不发 completion notification；retry/compaction 期间不会在 90s 被误回收。
+17. 2.x permission reply 通过 command socket 完成真实回写；form reply 在 transport 未证实前保持 blocked；共享 pid 下按 sessionID/directory 路由；command-socket-only capability 下 prompt 走 command socket。
+
+第 14–17 条的 owner 是独立的 2.x 兼容工作流；本 spec 的 Phase 0 只登记这些场景，不把它们算作 1.x/通用 provider 的 Phase 0 退出条件。OpenCode 的 execution outcome（completed/failed/interrupted）是专有通道类型，不与 hook-only 的 `StopOutcome` 强制共用一个枚举；实现可以复用，但契约边界保持独立。
 
 测试边界：
 
@@ -440,7 +447,7 @@ Phase 3 退出条件必须是可搜索验证的：`rg -n "cursorStopped|traeStop
 - Store 测试覆盖 session 创建、注册、回放、provider mismatch。
 - Runtime/ingress 测试覆盖 FIFO 和批次顺序。
 - 至少保留现有 provider adapter fixture 测试，不把专有 wire 行为交给通用 projector 测试。
-- opencode 列的运行前提见 §1.4：词表翻译留在插件层时，Swift 侧只会看到 1.x 的 13 个事件名。
+- opencode 1.x 列在 1.18.29–1.19.6 上运行；2.x 列使用独立 golden fixture，并至少在真实 2.5.1 跑一次用户 prompt、工具成功/失败、权限回复、问答渲染/映射（回写按 blocked 标记）、retry、静默兜底和结束通知。
 
 ## 9. 新增 agent 准入清单
 
@@ -458,6 +465,8 @@ Phase 3 退出条件必须是可搜索验证的：`rg -n "cursorStopped|traeStop
 - `SessionEventIngress` 仍保证 content → lifecycle、跨 provider FIFO 和注册前回放。
 - `sessionClosed` 不会误删 session；通用 `sessionEnded` 的删除语义保持不变。
 - 新增 `SessionProvider` case 时，中心化 profile 构造点编译失败或完整性测试失败，不能静默 fallback。
+- OpenCode 支持口径明确为 1.18.29–1.19.6 + 2.5.1 目标；v1.15.13 / v1.17.x 不再被新插件加载矩阵误标为支持。
+- 2.x golden fixture、失败/中断、permission reply、form 渲染/映射与 blocked 状态、capability-gated prompt send、retry/compaction 活性全部通过，才可声明当前兼容范围；form 回写在 transport 证实前不得写成已支持。
 - 全量 NookTests 通过；如执行真实 provider 手测，单独记录已验证的 provider/版本和未覆盖项。
 
 ## 11. 风险与限制
@@ -466,6 +475,7 @@ Phase 3 退出条件必须是可搜索验证的：`rg -n "cursorStopped|traeStop
 - **registry 降低编译期保障**：任何“未知 provider 用默认值”的实现都不可接受。
 - **专有通道继续存在**：Claude / Codex / OpenCode 不会因为 profile 化而变成同一数据源。
 - **provider 协议会漂移**：OpenCode 兼容性、hook event 名称和 payload 仍需按各自兼容文档复测。
+- **2.x 不是“插件层纯翻译”**：失败/中断终态、command-socket prompt send 和 serverPort probe 抑制必须触碰 Swift 侧；若坚持 Swift 零改动，只能得到不完整兼容。
 - **测试环境差异**：worker 报告、真实 app 手测和主会话验证分开记录，不能互相替代。
 
 ## 12. 评审记录
