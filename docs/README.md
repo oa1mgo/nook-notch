@@ -47,6 +47,7 @@ Read by task, not front to back. Hard constraints and commit rules live in [`../
 | [`2026-07-10-opencode-permission-handling.md`](specs/2026-07-10-opencode-permission-handling.md) | permission.asked/replied flow, approval bar, auto-expand |
 | [`2026-08-09-opencode-server-api-input.md`](specs/2026-08-09-opencode-server-api-input.md) | User-input path (server API vs tmux send-keys) |
 | [`2026-08-13-opencode-multi-instance-pid-isolation.md`](specs/2026-08-13-opencode-multi-instance-pid-isolation.md) | Multi-instance pid/port/command-socket mapping |
+| [`specs/fixtures/opencode-2x/README.md`](specs/fixtures/opencode-2x/README.md) | 2.x 事件词表的**原始落盘证据**（池 A / 池 B fixture + 探针模板 + 复核脚本）——matrix 里的每个数字都可在此复核 |
 
 ### Question & permission UI
 

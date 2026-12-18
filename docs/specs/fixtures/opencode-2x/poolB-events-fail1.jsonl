@@ -1,0 +1,16 @@
+{"ts":1797489309920,"type":"integration.updated","location":{"directory":"/private/tmp/nook-verify/work"},"data":{}}
+{"ts":1797489309921,"type":"provider.updated","location":{"directory":"/private/tmp/nook-verify/work"},"data":{}}
+{"ts":1797489309921,"type":"model.updated","location":{"directory":"/private/tmp/nook-verify/work"},"data":{}}
+{"ts":1797489309921,"type":"agent.updated","location":{"directory":"/private/tmp/nook-verify/work"},"data":{}}
+{"ts":1797489309921,"type":"command.updated","location":{"directory":"/private/tmp/nook-verify/work"},"data":{}}
+{"ts":1797489309921,"type":"skill.updated","location":{"directory":"/private/tmp/nook-verify/work"},"data":{}}
+{"ts":1797489309921,"type":"artifact.updated","location":{"directory":"/private/tmp/nook-verify/work"},"data":{}}
+{"ts":1797489309921,"type":"websearch.updated","location":{"directory":"/private/tmp/nook-verify/work"},"data":{}}
+{"ts":1797489309921,"type":"reference.updated","location":{"directory":"/private/tmp/nook-verify/work"},"data":{}}
+{"ts":1797489309921,"type":"plugin.updated","location":{"directory":"/private/tmp/nook-verify/work"},"data":{}}
+{"ts":1797489309921,"type":"session.inbox.enqueued","location":{"directory":"/private/tmp/nook-verify/work"},"data":{"sessionID":"ses_d7d49c7fdffePx7O33sUg1tzHl","inboxID":"msg_282b6380f00172Fn4Cx0rCwOW5","item":{"type":"user","payload":{"text":"hi","files":[]},"delivery":"steer"}}}
+{"ts":1797489309932,"type":"session.execution.started","data":{"sessionID":"ses_d7d49c7fdffePx7O33sUg1tzHl"}}
+{"ts":1797489309932,"type":"session.instructions.updated","location":{"directory":"/private/tmp/nook-verify/work"},"data":{"sessionID":"ses_d7d49c7fdffePx7O33sUg1tzHl","delta":{"core/codemode":"446d62947e46260d7ef247aa6d47d10b5726a638cc21958fc867c09fe11f579e","core/skill-guidance":"5e5d634e9efb6fcecb03aa516b8d859701efc43bf0957a7bd51ba64b5bc313d4","core/instructions":"a38be8e3f33c87d91d0d1220b34d041bbe3ecf076f9cabd52bc5f1427df4fce0","core/date":"ed2c6ba44e5d5e4181b6d2d5a308d4d3cbdffc98e9b08e5459459ab5b7a18171","core/environment":"0cd6845d98209569bbbcb7cf42182b11e71bb37ea1c6b7ffa064925333f77fde"}}}
+{"ts":1797489309932,"type":"session.inbox.delivered","location":{"directory":"/private/tmp/nook-verify/work"},"data":{"sessionID":"ses_d7d49c7fdffePx7O33sUg1tzHl","inboxID":"msg_282b6380f00172Fn4Cx0rCwOW5"}}
+{"ts":1797489309933,"type":"session.execution.failed","data":{"sessionID":"ses_d7d49c7fdffePx7O33sUg1tzHl","error":{"type":"provider.no-route","message":"Model unavailable: opencode/definitely-not-a-model-xyz"}}}
+{"ts":1797489309943,"type":"location.shutdown","location":{"directory":"/private/tmp/nook-verify/work"},"data":{}}
