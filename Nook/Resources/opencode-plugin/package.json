@@ -1,13 +1,13 @@
 {
   "name": "nook",
-  "version": "1.5.1",
-  "description": "Forwards OpenCode lifecycle events to the Nook dynamic island",
+  "version": "1.6.0",
+  "description": "Forwards OpenCode lifecycle events to the Nook dynamic island (1.x server + 2.x setup)",
   "type": "module",
   "main": "index.js",
   "exports": {
     "./server": "./index.js"
   },
   "engines": {
-    "opencode": ">=1.0.0"
+    "opencode": ">=1.18.29"
   }
 }
