@@ -115,6 +115,13 @@ actor SessionStore {
     /// signal — keep it generous.
     private let opencodeExtendedQuietExpirationSeconds: TimeInterval = 600
 
+    /// opencode 2.x disconnected sessions (decision B) keep their row and
+    /// history, but must not leak forever: reap after 24h with no events.
+    /// A daemon restart within a day should be able to reconnect the same
+    /// sessionID + cwd. Once reaped, opencode chat history is NOT reloaded
+    /// from disk (loadHistoryFromFile is Claude-only) — known tradeoff.
+    private let opencodeDisconnectedExpirationSeconds: TimeInterval = 24 * 60 * 60
+
     /// Providers whose only end-of-turn signal is a `Stop` hook: no heartbeat
     /// stream, no transcript/status file we can poll (`MiniMaxHookAdapter`,
     /// `TraeHookAdapter`, `WorkBuddyHookAdapter`, `AntigravityHookAdapter`,
@@ -171,8 +178,15 @@ actor SessionStore {
     /// The plugin sends `opencode.capabilities` before the first compatible
     /// event of a session, so the declaration routinely arrives before the
     /// session itself exists. It must not be dropped — the session picks it
-    /// up when it is created.
-    private var pendingOpencodeCapabilities: [String: OpencodeCapabilities] = [:]
+    /// up when it is created. The plugin-injected pid rides along: for 2.x it
+    /// is the shared service process that owns the pid-scoped command socket.
+    private var pendingOpencodeCapabilities: [String: PendingOpencodeCapabilities] = [:]
+
+    private struct PendingOpencodeCapabilities {
+        let capabilities: OpencodeCapabilities
+        let pid: Int?
+        let receivedAt: Date
+    }
 
     /// Permission prompts publish a completion notification (sound/bounce) so the
     /// user notices an actionable prompt. Auto-answered prompts (`opencode run
@@ -1105,11 +1119,14 @@ actor SessionStore {
             phase: .idle
         )
         // Pick up a capability that arrived before the session existed.
-        if let capabilities = pendingOpencodeCapabilities.removeValue(forKey: sessionId) {
-            session.opencodeCapabilities = capabilities
+        if let pending = pendingOpencodeCapabilities.removeValue(forKey: sessionId) {
+            session.opencodeCapabilities = pending.capabilities
             session.opencodeCapabilitiesAt = Date()
-            if capabilities.commandSocketOnly {
+            if pending.capabilities.commandSocketOnly {
                 session.serverPort = nil
+            }
+            if let pid = pending.pid {
+                session.pid = pid
             }
         }
         return registerNewSession(session)
@@ -1180,7 +1197,8 @@ actor SessionStore {
 
         // Probe OpenCode server port if not yet known (plugin's serverPort
         // event may have been lost due to race with socket connection).
-        if session.serverPort == nil && opencodeServerPortFallback == nil && opencodeServerPorts.isEmpty {
+        if session.serverPort == nil && opencodeServerPortFallback == nil && opencodeServerPorts.isEmpty
+            && session.opencodeCapabilities?.commandSocketOnly != true {
             scheduleOpencodeServerPortProbe()
         }
 
@@ -1234,7 +1252,8 @@ actor SessionStore {
         var session = sessions[sessionId] ?? createOpencodeSession(sessionId: sessionId, cwd: cwd)
 
         // Retry probe if server port still unknown (plugin event may arrive late).
-        if session.serverPort == nil && opencodeServerPortFallback == nil && opencodeServerPorts.isEmpty {
+        if session.serverPort == nil && opencodeServerPortFallback == nil && opencodeServerPorts.isEmpty
+            && session.opencodeCapabilities?.commandSocketOnly != true {
             scheduleOpencodeServerPortProbe()
         }
         enrichOpencodeRuntimeMetadata(session: &session)
@@ -1354,6 +1373,31 @@ actor SessionStore {
             session.phase = .idle
             session.pendingQuestionContext = nil
         }
+        // `interrupted(reason: "shutdown")` means the opencode daemon /
+        // location is going away. Under decision B the session row and its
+        // history survive: move it into the disconnected phase (reversible
+        // when the same sessionID + cwd reappears; bounded by the TTL in
+        // recheckAllSessions). Active and idle sessions land here alike.
+        var movedToDisconnected = false
+        if case .interrupted(let reason) = outcome, reason == "shutdown",
+           session.phase != .disconnected,
+           session.phase.canTransition(to: .disconnected) {
+            interruptStalledTools(in: &session, includeWaitingForApproval: true)
+            session.toolTracker.inProgress.removeAll()
+            session.phase = .disconnected
+            session.pendingQuestionContext = nil
+            session.completionNotificationAt = nil
+            session.lastActivity = Date()
+            // Host binding must not outlive the dead daemon pid: refreshHostsIfNeeded
+            // short-circuits on `hostResolvedForPid == pid`, and the old pid
+            // never changes, so the badge would hang on a dead process forever.
+            session.host = nil
+            session.hostResolvedForPid = nil
+            session.pid = nil
+            hostResolutionTokens.removeValue(forKey: sessionId)
+            cancelPermissionPromptNotification(sessionId: sessionId)
+            movedToDisconnected = true
+        }
         // Keep any pending delayed permission prompt notification while the
         // session remains waiting for approval; firePermissionPromptNotification
         // verifies the live phase and requestId before publishing. Cancel only
@@ -1379,7 +1423,7 @@ actor SessionStore {
         case .failed(let error):
             writeDebugLogAsync("[opencode-lifecycle] execution failed session=\(sessionId.prefix(12)) type=\(error.type) message=\(error.message)")
         case .interrupted(let reason):
-            writeDebugLogAsync("[opencode-lifecycle] execution interrupted session=\(sessionId.prefix(12)) reason=\(reason)")
+            writeDebugLogAsync("[opencode-lifecycle] execution interrupted session=\(sessionId.prefix(12)) reason=\(reason) disconnected=\(movedToDisconnected)")
         }
     }
 
@@ -1406,6 +1450,13 @@ actor SessionStore {
         if var session = sessions[sessionId] {
             session.opencodeCapabilities = capabilities
             session.opencodeCapabilitiesAt = Date()
+            // The plugin injects its own process pid into compat events. For
+            // 2.x that is the shared service process owning the pid-scoped
+            // command socket (and the host-resolution target); record it so
+            // the command path is not left to a process-tree guess.
+            if let pid {
+                session.pid = pid
+            }
             // A command-socket-only instance has no HTTP server: drop any port
             // we may have bound (e.g. from a legacy probe) and refuse later
             // fallback writes.
@@ -1413,6 +1464,9 @@ actor SessionStore {
                 session.serverPort = nil
             }
             sessions[sessionId] = session
+            if commandSocketOnly {
+                cancelOpencodeServerPortProbeIfUnneeded()
+            }
             publishState()
             return
         }
@@ -1420,7 +1474,9 @@ actor SessionStore {
         // Not registered yet — stash it so the session picks it up when it
         // materialises. 1.x code paths are unaffected: `nil` means "no
         // declaration", which is what every 1.x session has.
-        pendingOpencodeCapabilities[sessionId] = capabilities
+        pendingOpencodeCapabilities[sessionId] = PendingOpencodeCapabilities(
+            capabilities: capabilities, pid: pid, receivedAt: Date()
+        )
         writeDebugLogAsync("[opencode-capabilities] stashed session=\(sessionId.prefix(12)) protocol=\(protocolVersion) commandSocketOnly=\(commandSocketOnly) formReply=\(formReply)")
     }
 
@@ -1485,6 +1541,26 @@ actor SessionStore {
         }
     }
 
+    /// Whether any opencode session still needs an HTTP server port. 2.x
+    /// command-socket-only sessions must never be bound to a 4096–4098
+    /// fallback, even when a 1.x server happens to be listening there.
+    private var hasOpencodeSessionNeedingServerPort: Bool {
+        sessions.values.contains { session in
+            session.provider == .opencode
+                && session.serverPort == nil
+                && session.opencodeCapabilities?.commandSocketOnly != true
+        }
+    }
+
+    /// Capability says every opencode session is command-socket-only: a
+    /// pending fallback-port probe for them is pointless, cancel it.
+    private func cancelOpencodeServerPortProbeIfUnneeded() {
+        guard !hasOpencodeSessionNeedingServerPort else { return }
+        opencodePortProbeTask?.cancel()
+        opencodePortProbeTask = nil
+        opencodePortProbeToken = nil
+    }
+
     private func probeOpencodeServerPort(token: UUID) async {
         defer {
             if opencodePortProbeToken == token {
@@ -1492,7 +1568,8 @@ actor SessionStore {
                 opencodePortProbeToken = nil
             }
         }
-        guard opencodeServerPortFallback == nil && opencodeServerPorts.isEmpty else { return }
+        guard opencodeServerPortFallback == nil && opencodeServerPorts.isEmpty,
+              hasOpencodeSessionNeedingServerPort else { return }
         let ports = [4096, 4097, 4098]
         for port in ports {
             guard !Task.isCancelled, opencodePortProbeToken == token else { return }
@@ -1502,7 +1579,8 @@ actor SessionStore {
             if let (_, response) = try? await URLSession.shared.data(for: request),
                let http = response as? HTTPURLResponse, http.statusCode == 200 {
                 guard !Task.isCancelled, opencodePortProbeToken == token,
-                      opencodeServerPortFallback == nil, opencodeServerPorts.isEmpty else { return }
+                      opencodeServerPortFallback == nil, opencodeServerPorts.isEmpty,
+                      hasOpencodeSessionNeedingServerPort else { return }
                 writeDebugLogAsync("[opencode-server] probe OK port=\(port)")
                 applyOpencodeFallbackPort(port)
                 return
@@ -1512,10 +1590,14 @@ actor SessionStore {
     }
 
     /// Legacy plugin / probe path: write global fallback and backfill all
-    /// opencode sessions that don't have a port yet.
+    /// opencode sessions that don't have a port yet. Command-socket-only
+    /// (2.x) sessions are never bound to a fallback port.
     private func applyOpencodeFallbackPort(_ port: Int) {
         opencodeServerPortFallback = port
-        for (id, var session) in sessions where session.provider == .opencode && session.serverPort == nil {
+        for (id, var session) in sessions
+        where session.provider == .opencode
+            && session.serverPort == nil
+            && session.opencodeCapabilities?.commandSocketOnly != true {
             session.serverPort = port
             sessions[id] = session
         }
@@ -1542,6 +1624,9 @@ actor SessionStore {
         // so each session's serverPort tracks its own pid authoritatively.
         opencodeServerPorts[pid] = port
         for (id, var session) in sessions where session.provider == .opencode {
+            // 2.x command-socket-only sessions have no HTTP server — never
+            // backfill a port into them.
+            guard session.opencodeCapabilities?.commandSocketOnly != true else { continue }
             if session.pid == pid {
                 session.serverPort = port
             } else if let sessionPid = session.pid, let known = opencodeServerPorts[sessionPid] {
@@ -2167,6 +2252,14 @@ actor SessionStore {
         #if DEBUG
         guard !runtimeMetadataDisabledForTesting else { return }
         #endif
+        // opencode 2.x: the plugin injects the shared service pid into every
+        // compat event; that pid owns the pid-scoped command socket. Never let
+        // a process-tree guess by cwd replace it. Disconnected sessions have
+        // had their pid cleared on purpose — keep them detached until the
+        // daemon announces itself again.
+        if session.opencodeCapabilities?.commandSocketOnly == true || session.phase == .disconnected {
+            return
+        }
         let tree = ProcessTreeBuilder.shared.buildTree()
         guard let process = bestMatchingOpencodeProcess(for: session.cwd, tree: tree) else {
             return
@@ -3065,6 +3158,7 @@ actor SessionStore {
     /// Hidden Codex startup sessions retain suppression until explicitly ended.
     private func removeSession(sessionId: String, preservingCodexSuppression: Bool = false) {
         sessions.removeValue(forKey: sessionId)
+        pendingOpencodeCapabilities.removeValue(forKey: sessionId)
         hostResolutionTokens.removeValue(forKey: sessionId)
         cancelPendingSync(sessionId: sessionId)
         cancelPermissionPromptNotification(sessionId: sessionId)
@@ -3294,10 +3388,28 @@ actor SessionStore {
             }
         }
 
+        // Capabilities stashed for a session that never materialised expire
+        // after a short window — the plugin sends them right before the
+        // session's first event, so minutes-late pickups do not happen.
+        let capabilityStashCutoff = now.addingTimeInterval(-300)
+        pendingOpencodeCapabilities = pendingOpencodeCapabilities.filter { $0.value.receivedAt > capabilityStashCutoff }
+
         for (sessionId, session) in Array(sessions) {
             if session.phase == .ended {
                 removeSession(sessionId: sessionId)
                 stateChanged = true
+                continue
+            }
+
+            if session.phase == .disconnected {
+                // Decision B: a disconnected 2.x session keeps its row and
+                // history, but only for the TTL window. Nothing else in this
+                // loop applies to it (pid is cleared, phase is not active).
+                if now.timeIntervalSince(session.lastActivity) > opencodeDisconnectedExpirationSeconds {
+                    writeDebugLogAsync("[opencode-lifecycle] disconnectedTTLExpired session=\(sessionId.prefix(12))")
+                    removeSession(sessionId: sessionId)
+                    stateChanged = true
+                }
                 continue
             }
 
@@ -3347,14 +3459,24 @@ actor SessionStore {
                 }
             }
 
-            if let pid = session.pid,
-               shouldRemoveWhenProcessExits(session) {
-                let isRunning = isProcessRunning(pid: pid)
-                if !isRunning {
-                    Self.logger.info("Process \(pid) no longer running, ending session \(sessionId.prefix(8))")
-                    removeSession(sessionId: sessionId)
-                    stateChanged = true
-                    continue
+            if let pid = session.pid {
+                switch processExitAction(for: session) {
+                case .keep:
+                    break
+                case .remove:
+                    if !isProcessRunning(pid: pid) {
+                        Self.logger.info("Process \(pid) no longer running, ending session \(sessionId.prefix(8))")
+                        removeSession(sessionId: sessionId)
+                        stateChanged = true
+                        continue
+                    }
+                case .disconnect:
+                    if !isProcessRunning(pid: pid) {
+                        Self.logger.info("Process \(pid) no longer running, disconnecting session \(sessionId.prefix(8))")
+                        markOpencodeSessionDisconnected(sessionId: sessionId, reason: "pid-exit")
+                        stateChanged = true
+                        continue
+                    }
                 }
             }
 
@@ -3452,17 +3574,65 @@ actor SessionStore {
         }
     }
 
-    private func shouldRemoveWhenProcessExits(_ session: SessionState) -> Bool {
+    /// What to do when the pid recorded on a session is no longer running.
+    private enum ProcessExitAction {
+        /// Keep the session untouched (providers without a meaningful pid).
+        case keep
+        /// Drop the session — the pid WAS the user's process (Claude/1.x TUI).
+        case remove
+        /// Keep the row and history but detach it from the dead daemon
+        /// (opencode 2.x command-socket-only sessions, decision B).
+        case disconnect
+    }
+
+    private func processExitAction(for session: SessionState) -> ProcessExitAction {
         switch session.provider {
         case .codex, .antigravity, .trae, .workbuddy, .minimax:
             // Codex runtime pids are best-effort hints for focusing a live turn.
             // Antigravity/Trae/WorkBuddy sessions are owned by their desktop apps
             // and have no per-session pid; completed sessions remain visible
             // until dismissed.
-            return false
-        case .claude, .opencode, .cursor:
-            return true
+            return .keep
+        case .claude, .cursor:
+            return .remove
+        case .opencode:
+            // 1.x: the pid is the user's TUI process, exiting means the user
+            // closed it. 2.x: the pid is the shared service daemon, whose
+            // lifetime is not the user's intent — never batch-delete; move to
+            // the disconnected phase instead (decision B).
+            if session.opencodeCapabilities?.commandSocketOnly == true {
+                return .disconnect
+            }
+            return .remove
         }
+    }
+
+    /// Move an opencode session into the disconnected phase (decision B).
+    ///
+    /// Keeps the row and its history (opencode history is NOT reloaded from
+    /// disk, so dropping the SessionState would lose it for good) while
+    /// detaching the dead daemon binding: host/hostResolvedForPid/pid are
+    /// cleared so the host badge cannot hang on a dead process and a later
+    /// daemon restart can re-resolve the host from the new pid.
+    private func markOpencodeSessionDisconnected(sessionId: String, reason: String) {
+        guard var session = sessions[sessionId], session.provider == .opencode else { return }
+        guard session.phase != .disconnected else { return }
+        guard session.phase.canTransition(to: .disconnected) else { return }
+
+        interruptStalledTools(in: &session, includeWaitingForApproval: true)
+        session.toolTracker.inProgress.removeAll()
+        session.phase = .disconnected
+        session.pendingQuestionContext = nil
+        session.completionNotificationAt = nil
+        // TTL is measured from the moment of disconnect.
+        session.lastActivity = Date()
+        session.host = nil
+        session.hostResolvedForPid = nil
+        session.pid = nil
+        hostResolutionTokens.removeValue(forKey: sessionId)
+        cancelPermissionPromptNotification(sessionId: sessionId)
+        sessions[sessionId] = session
+        writeDebugLogAsync("[opencode-lifecycle] disconnected session=\(sessionId.prefix(12)) reason=\(reason)")
     }
 
     /// Check if a process is still running
@@ -3613,6 +3783,7 @@ actor SessionStore {
         earlyChatItemBuffer.removeAll()
         provisionalSessionPids.removeAll()
         opencodeCompletionNotifiedSessions.removeAll()
+        pendingOpencodeCapabilities.removeAll()
         #if DEBUG
         runtimeMetadataDisabledForTesting = true
         #endif
@@ -3653,6 +3824,14 @@ actor SessionStore {
     func setSessionPidForTesting(sessionId: String, pid: Int?) {
         guard var session = sessions[sessionId] else { return }
         session.pid = pid
+        sessions[sessionId] = session
+        publishState()
+    }
+
+    func setSessionHostForTesting(sessionId: String, host: SessionHost, resolvedForPid pid: Int) {
+        guard var session = sessions[sessionId] else { return }
+        session.host = host
+        session.hostResolvedForPid = pid
         sessions[sessionId] = session
         publishState()
     }
