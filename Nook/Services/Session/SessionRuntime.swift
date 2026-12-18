@@ -187,6 +187,14 @@ final class SessionRuntime {
             return .opencodePermissionReplied(sessionId: sessionId, requestId: requestId, reply: reply)
         case .serverPortReceived(let sessionId, let port, let version, let pid):
             return .opencodeServerPortReceived(sessionId: sessionId, port: port, version: version, pid: pid)
+        case .capabilitiesReceived(let sessionId, let cwd, let pid, let protocolVersion, let commandSocketOnly, let formReply):
+            return .opencodeCapabilitiesReceived(sessionId: sessionId, cwd: cwd, pid: pid, protocolVersion: protocolVersion, commandSocketOnly: commandSocketOnly, formReply: formReply)
+        case .executionFailed(let sessionId, let cwd, let error):
+            return .opencodeStoppedWithOutcome(sessionId: sessionId, cwd: cwd, outcome: .failed(error))
+        case .executionInterrupted(let sessionId, let cwd, let reason):
+            return .opencodeStoppedWithOutcome(sessionId: sessionId, cwd: cwd, outcome: .interrupted(reason: reason))
+        case .sessionRemoved(let sessionId, let cwd, let reason):
+            return .opencodeSessionRemoved(sessionId: sessionId, cwd: cwd, reason: reason)
         case .subagentStarted(let sessionId, let taskToolId):
             // The adapter has already rewritten a child ID to its parent.
             return .subagentStarted(sessionId: sessionId, taskToolId: taskToolId)

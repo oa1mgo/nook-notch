@@ -353,6 +353,14 @@ final class OpencodeHookAdapter: @unchecked Sendable {
             handled = handlePermissionReplied(props)
         case "serverPort":
             handled = handleServerPort(props, sessionId: sessionId)
+        case "opencode.capabilities":
+            handled = handleCapabilities(props, sessionId: sessionId)
+        case "opencode.execution.failed":
+            handled = handleExecutionFailed(props, sessionId: sessionId)
+        case "opencode.execution.interrupted":
+            handled = handleExecutionInterrupted(props, sessionId: sessionId)
+        case "opencode.sessionRemoved":
+            handled = handleSessionRemoved(props, sessionId: sessionId)
         case "message.updated":
             handled = handleMessageUpdated(props)
         case "message.part.updated":
@@ -1007,6 +1015,133 @@ final class OpencodeHookAdapter: @unchecked Sendable {
         }()
         Self.logNotice("→ serverPort session=\(sessionId) port=\(port) pid=\(pid ?? -1) version=\(version ?? "-")")
         return [.serverPortReceived(sessionId: sessionId, port: port, version: version, pid: pid)]
+    }
+
+    // MARK: - opencode 2.x Compatibility Handlers
+    //
+    // The plugin translates the renamed 2.x vocabulary into 1.x-compatible
+    // events and emits these four compat events for the things the 1.x
+    // surface cannot express. See
+    // docs/specs/2026-06-17-opencode-v1.17-compatibility-matrix.md §4.1.
+
+    /// Resolve a compat event's cwd.
+    ///
+    /// 2.x payloads always carry `properties.cwd` (the plugin injects
+    /// `location.directory`), which is the only reliable source for a session
+    /// Nook has not registered yet. The `sessionCwd` map is the fallback for
+    /// events that arrive after the session was seen.
+    private static func compatCwd(_ props: [String: AnyCodable], sessionId: String) -> String {
+        if let cwd = props["cwd"]?.value as? String, !cwd.isEmpty {
+            return cwd
+        }
+        lock.lock()
+        let v = sessionCwd[sessionId] ?? ""
+        lock.unlock()
+        return v
+    }
+
+    /// `opencode.capabilities` — what the instance can do.
+    ///
+    /// The plugin sends this before the first compatible event of a session.
+    /// `commandSocketOnly` cannot be inferred from a missing serverPort (a 1.x
+    /// TUI may also lack one), so it has to be declared.
+    private static func handleCapabilities(_ props: [String: AnyCodable], sessionId: String) -> [OpencodeSessionEvent] {
+        guard let sessionId = props["sessionID"]?.value as? String else { return [] }
+        let cwd = compatCwd(props, sessionId: sessionId)
+        let protocolVersion = (props["protocol"]?.value as? Int) ?? 2
+        let commandSocketOnly = (props["commandSocketOnly"]?.value as? Bool) ?? false
+        let formReply = (props["formReply"]?.value as? Bool) ?? false
+        let pid = instancePid(from: props)
+        Self.logNotice("→ capabilities session=\(sessionId) protocol=\(protocolVersion) commandSocketOnly=\(commandSocketOnly) formReply=\(formReply)")
+        return [.capabilitiesReceived(
+            sessionId: sessionId, cwd: cwd, pid: pid,
+            protocolVersion: protocolVersion,
+            commandSocketOnly: commandSocketOnly, formReply: formReply
+        )]
+    }
+
+    /// Read an integer out of a decoded JSON value.
+    ///
+    /// `AnyCodable` decodes a JSON number as `Int` when it is integral and
+    /// `Double` otherwise, and a plugin may also send the value as a string.
+    /// All three shapes mean the same thing here.
+    private static func compatInt(_ value: Any?) -> Int? {
+        switch value {
+        case let int as Int:
+            return int
+        case let double as Double:
+            return Int(double)
+        case let string as String:
+            return Int(string)
+        default:
+            return nil
+        }
+    }
+
+    /// `opencode.execution.failed` — the turn failed.
+    ///
+    /// A failure is a terminal outcome but NOT a completion, so it must not
+    /// produce a completion notification. Pending text/reasoning is flushed
+    /// before the terminal event, exactly like the idle path — otherwise the
+    /// last streamed sentences of a failed turn would be lost.
+    private static func handleExecutionFailed(_ props: [String: AnyCodable], sessionId: String) -> [OpencodeSessionEvent] {
+        guard let sessionId = props["sessionID"]?.value as? String else { return [] }
+        let cwd = compatCwd(props, sessionId: sessionId)
+        let error = props["error"]?.value as? [String: Any] ?? [:]
+        let type = error["type"] as? String ?? "unknown"
+        let message = error["message"] as? String ?? ""
+        let status = compatInt(error["status"])
+        let response = error["response"] as? String
+        let retryAfterMs = compatInt(error["retryAfterMs"])
+        let flushed = finishCompatTurn(sessionId: sessionId, cwd: cwd)
+        Self.logNotice("→ execution.failed session=\(sessionId) type=\(type) flushed=\(flushed.count)")
+        return flushed + [.executionFailed(
+            sessionId: sessionId, cwd: cwd,
+            error: OpencodeExecutionError(
+                type: type, message: message,
+                status: status, response: response, retryAfterMs: retryAfterMs
+            )
+        )]
+    }
+
+    /// `opencode.execution.interrupted` — the turn was interrupted.
+    ///
+    /// The reason goes to debug output rather than becoming four provider
+    /// branches.
+    private static func handleExecutionInterrupted(_ props: [String: AnyCodable], sessionId: String) -> [OpencodeSessionEvent] {
+        guard let sessionId = props["sessionID"]?.value as? String else { return [] }
+        let cwd = compatCwd(props, sessionId: sessionId)
+        let reason = props["reason"]?.value as? String ?? "user"
+        let flushed = finishCompatTurn(sessionId: sessionId, cwd: cwd)
+        Self.logNotice("→ execution.interrupted session=\(sessionId) reason=\(reason) flushed=\(flushed.count)")
+        return flushed + [.executionInterrupted(sessionId: sessionId, cwd: cwd, reason: reason)]
+    }
+
+    /// `opencode.sessionRemoved` — the session was genuinely deleted.
+    ///
+    /// Under decision B this is the only removal source: `location.shutdown`
+    /// marks the session disconnected instead, because the shared daemon's
+    /// lifetime is not the user's intent.
+    private static func handleSessionRemoved(_ props: [String: AnyCodable], sessionId: String) -> [OpencodeSessionEvent] {
+        guard let sessionId = props["sessionID"]?.value as? String else { return [] }
+        let cwd = compatCwd(props, sessionId: sessionId)
+        let reason = props["reason"]?.value as? String ?? "deleted"
+        let flushed = finishCompatTurn(sessionId: sessionId, cwd: cwd)
+        Self.logNotice("→ sessionRemoved session=\(sessionId) reason=\(reason) flushed=\(flushed.count)")
+        return flushed + [.sessionRemoved(sessionId: sessionId, cwd: cwd, reason: reason)]
+    }
+
+    /// Shared teardown for a compat terminal event: flush pending
+    /// text/reasoning for the session, mark it recently stopped (so a late
+    /// `session.updated` cannot resurrect it as a phantom `.sessionStart`),
+    /// and drop the adapter's per-session state.
+    private static func finishCompatTurn(sessionId: String, cwd: String) -> [OpencodeSessionEvent] {
+        lock.lock()
+        recentlyStoppedSessions[sessionId] = Date()
+        lock.unlock()
+        let flushed = flushPendingText(forSession: sessionId, cwd: cwd)
+        cleanupState(forSession: sessionId)
+        return flushed
     }
 
     // MARK: - Message Handlers

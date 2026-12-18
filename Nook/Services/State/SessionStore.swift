@@ -165,6 +165,15 @@ actor SessionStore {
     /// a late chat item must not re-arm the notification.
     private var opencodeCompletionNotifiedSessions: Set<String> = []
 
+    /// Capabilities declared by the plugin for sessions that are not
+    /// registered yet.
+    ///
+    /// The plugin sends `opencode.capabilities` before the first compatible
+    /// event of a session, so the declaration routinely arrives before the
+    /// session itself exists. It must not be dropped — the session picks it
+    /// up when it is created.
+    private var pendingOpencodeCapabilities: [String: OpencodeCapabilities] = [:]
+
     /// Permission prompts publish a completion notification (sound/bounce) so the
     /// user notices an actionable prompt. Auto-answered prompts (`opencode run
     /// --auto` replies within milliseconds) would ring for a prompt the user
@@ -316,6 +325,19 @@ actor SessionStore {
 
         case .opencodeStopped(let sessionId, let cwd):
             processOpencodeStop(sessionId: sessionId, cwd: cwd)
+
+        case .opencodeCapabilitiesReceived(let sessionId, let cwd, let pid, let protocolVersion, let commandSocketOnly, let formReply):
+            processOpencodeCapabilitiesReceived(
+                sessionId: sessionId, cwd: cwd, pid: pid,
+                protocolVersion: protocolVersion,
+                commandSocketOnly: commandSocketOnly, formReply: formReply
+            )
+
+        case .opencodeStoppedWithOutcome(let sessionId, let cwd, let outcome):
+            processOpencodeStop(sessionId: sessionId, cwd: cwd, outcome: outcome)
+
+        case .opencodeSessionRemoved(let sessionId, let cwd, let reason):
+            processOpencodeSessionRemoved(sessionId: sessionId, cwd: cwd, reason: reason)
 
         case .opencodePermissionRequested(let sessionId, let cwd, let permission, let requestId, let toolUseId, let input, let inputSummary, let alwaysPatterns):
             processOpencodePermissionRequested(
@@ -1074,7 +1096,7 @@ actor SessionStore {
     // MARK: - OpenCode Session Processing
 
     private func createOpencodeSession(sessionId: String, cwd: String) -> SessionState {
-        let session = SessionState(
+        var session = SessionState(
             sessionId: sessionId,
             provider: .opencode,
             cwd: cwd,
@@ -1082,6 +1104,14 @@ actor SessionStore {
             serverPort: nil,
             phase: .idle
         )
+        // Pick up a capability that arrived before the session existed.
+        if let capabilities = pendingOpencodeCapabilities.removeValue(forKey: sessionId) {
+            session.opencodeCapabilities = capabilities
+            session.opencodeCapabilitiesAt = Date()
+            if capabilities.commandSocketOnly {
+                session.serverPort = nil
+            }
+        }
         return registerNewSession(session)
     }
 
@@ -1290,6 +1320,15 @@ actor SessionStore {
     }
 
     private func processOpencodeStop(sessionId: String, cwd: String) {
+        processOpencodeStop(sessionId: sessionId, cwd: cwd, outcome: .completed)
+    }
+
+    /// Handle a turn-ending stop with an explicit outcome.
+    ///
+    /// A 2.x failure or interruption is a terminal outcome but NOT a
+    /// completion: the user must never get a "done" notification for a run
+    /// that failed. `.completed` keeps the 1.x behaviour exactly.
+    private func processOpencodeStop(sessionId: String, cwd: String, outcome: OpencodeTurnOutcome) {
         guard shouldProcessProviderSession(sessionId: sessionId, provider: .opencode, eventName: "stop") else { return }
         if sessions[sessionId] == nil, !registeredSessionIds.contains(sessionId) {
             writeDebugLogAsync("[opencode-lifecycle] ignored pre-registration stop session=\(sessionId.prefix(12)) cwd=\(cwd)")
@@ -1328,10 +1367,74 @@ actor SessionStore {
         // No completion sound/bounce for non-active sessions: Nook can be launched
         // mid-turn, and a late `.stop` must not announce a completion the user
         // never saw start.
-        if wasActive && !hadRunningTools && !opencodeCompletionNotifiedSessions.contains(sessionId) {
-            opencodeCompletionNotifiedSessions.insert(sessionId)
-            publishCompletionNotification(for: session)
+        //
+        // A failed or interrupted turn never notifies at all — the run did not
+        // complete, so announcing it would be wrong.
+        switch outcome {
+        case .completed:
+            if wasActive && !hadRunningTools && !opencodeCompletionNotifiedSessions.contains(sessionId) {
+                opencodeCompletionNotifiedSessions.insert(sessionId)
+                publishCompletionNotification(for: session)
+            }
+        case .failed(let error):
+            writeDebugLogAsync("[opencode-lifecycle] execution failed session=\(sessionId.prefix(12)) type=\(error.type) message=\(error.message)")
+        case .interrupted(let reason):
+            writeDebugLogAsync("[opencode-lifecycle] execution interrupted session=\(sessionId.prefix(12)) reason=\(reason)")
         }
+    }
+
+    /// Record what the opencode instance can do.
+    ///
+    /// The plugin sends capabilities before the first compatible event of a
+    /// session, so the declaration can arrive before the session is
+    /// registered — stash it by session id either way, and never drop it.
+    private func processOpencodeCapabilitiesReceived(
+        sessionId: String,
+        cwd: String,
+        pid: Int?,
+        protocolVersion: Int,
+        commandSocketOnly: Bool,
+        formReply: Bool
+    ) {
+        guard shouldProcessProviderSession(sessionId: sessionId, provider: .opencode, eventName: "capabilities") else { return }
+        let capabilities = OpencodeCapabilities(
+            protocolVersion: protocolVersion,
+            commandSocketOnly: commandSocketOnly,
+            formReply: formReply
+        )
+
+        if var session = sessions[sessionId] {
+            session.opencodeCapabilities = capabilities
+            session.opencodeCapabilitiesAt = Date()
+            // A command-socket-only instance has no HTTP server: drop any port
+            // we may have bound (e.g. from a legacy probe) and refuse later
+            // fallback writes.
+            if commandSocketOnly {
+                session.serverPort = nil
+            }
+            sessions[sessionId] = session
+            publishState()
+            return
+        }
+
+        // Not registered yet — stash it so the session picks it up when it
+        // materialises. 1.x code paths are unaffected: `nil` means "no
+        // declaration", which is what every 1.x session has.
+        pendingOpencodeCapabilities[sessionId] = capabilities
+        writeDebugLogAsync("[opencode-capabilities] stashed session=\(sessionId.prefix(12)) protocol=\(protocolVersion) commandSocketOnly=\(commandSocketOnly) formReply=\(formReply)")
+    }
+
+    /// A session was genuinely deleted by opencode.
+    ///
+    /// Under decision B this is the ONLY removal source — `location.shutdown`
+    /// marks the session disconnected instead of removing it, because the
+    /// shared daemon's lifetime is not the user's intent.
+    private func processOpencodeSessionRemoved(sessionId: String, cwd: String, reason: String) {
+        guard shouldProcessProviderSession(sessionId: sessionId, provider: .opencode, eventName: "sessionRemoved") else { return }
+        writeDebugLogAsync("[opencode-lifecycle] session removed session=\(sessionId.prefix(12)) reason=\(reason)")
+        pendingOpencodeCapabilities.removeValue(forKey: sessionId)
+        removeSession(sessionId: sessionId)
+        publishState()
     }
 
     private func processOpencodePromptSubmitted(sessionId: String, cwd: String, prompt: String) {

@@ -123,6 +123,7 @@ final class OpencodeChatItemAdapter: @unchecked Sendable {
             return true
         case .sessionStart, .sessionTitle, .processingStarted, .waitingForUserInput, .stop,
              .permissionAsked, .permissionReplied, .serverPortReceived,
+             .capabilitiesReceived, .executionFailed, .executionInterrupted, .sessionRemoved,
              .subagentStarted, .subagentToolExecuted, .subagentToolCompleted, .subagentStopped:
             return false
         }
@@ -293,6 +294,7 @@ final class OpencodeChatItemAdapter: @unchecked Sendable {
 
         case .sessionStart, .sessionTitle, .processingStarted, .waitingForUserInput, .stop,
              .permissionAsked, .permissionReplied, .serverPortReceived,
+             .capabilitiesReceived, .executionFailed, .executionInterrupted, .sessionRemoved,
              .subagentStarted, .subagentToolExecuted, .subagentToolCompleted, .subagentStopped:
             return []
         }

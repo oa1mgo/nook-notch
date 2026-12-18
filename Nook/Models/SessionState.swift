@@ -36,6 +36,27 @@ struct SessionState: Equatable, Identifiable, Sendable {
     /// used by provider runtime metadata. A pid change invalidates `host`.
     var hostResolvedForPid: Int?
 
+    // MARK: - OpenCode 2.x Capabilities
+
+    /// What the opencode instance backing this session can do, as declared by
+    /// the plugin's `opencode.capabilities` event.
+    ///
+    /// `nil` for 1.x sessions, which need no declaration. For 2.x:
+    /// - `protocolVersion` is 2 for the renamed event vocabulary.
+    /// - `commandSocketOnly` means the instance exposes no HTTP server port, so
+    ///   prompts must go through the command socket. It cannot be inferred from
+    ///   a missing `serverPort` — a 1.x TUI may also lack one — so every
+    ///   consumer (ChatView, the serverPort probe, the question reply provider)
+    ///   reads this flag.
+    /// - `formReply` says whether `ctx.session.form.reply` is available for
+    ///   answering questions.
+    var opencodeCapabilities: OpencodeCapabilities?
+
+    /// When this session's capability was declared.
+    ///
+    /// Used to age out a capability whose session never materialised.
+    var opencodeCapabilitiesAt: Date?
+
     // MARK: - State Machine
 
     /// Current phase in the session lifecycle.
@@ -109,6 +130,8 @@ struct SessionState: Equatable, Identifiable, Sendable {
         serverPort: Int? = nil,
         host: SessionHost? = nil,
         hostResolvedForPid: Int? = nil,
+        opencodeCapabilities: OpencodeCapabilities? = nil,
+        opencodeCapabilitiesAt: Date? = nil,
         phase: SessionPhase = .idle,
         promptMeta: PromptMeta? = nil,
         chatItems: [ChatHistoryItem] = [],
@@ -134,6 +157,8 @@ struct SessionState: Equatable, Identifiable, Sendable {
         self.serverPort = serverPort
         self.host = host
         self.hostResolvedForPid = hostResolvedForPid
+        self.opencodeCapabilities = opencodeCapabilities
+        self.opencodeCapabilitiesAt = opencodeCapabilitiesAt
         self.phase = phase
         self.promptMeta = promptMeta
         self.chatItems = chatItems

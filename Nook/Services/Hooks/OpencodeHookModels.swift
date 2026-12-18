@@ -19,6 +19,41 @@ struct OpencodeHookEnvelope: Decodable, Sendable {
     let properties: [String: AnyCodable]?
 }
 
+/// What an opencode instance can do, declared by the plugin's
+/// `opencode.capabilities` event.
+///
+/// 1.x sessions never declare this — `nil` means "no declaration", which is
+/// how every 1.x code path keeps working unchanged.
+struct OpencodeCapabilities: Sendable, Equatable {
+    /// The opencode protocol version. 2 for the renamed 2.x vocabulary.
+    let protocolVersion: Int
+
+    /// The instance exposes no HTTP server port, so prompts must be sent
+    /// through the command socket.
+    ///
+    /// This cannot be inferred from a missing `serverPort`: a 1.x TUI started
+    /// without `--port` also has none. The plugin must declare it.
+    let commandSocketOnly: Bool
+
+    /// `ctx.session.form.reply` is available for answering questions.
+    ///
+    /// Verified on 2.5.1 (2026-12-17): the call resolves and opencode emits
+    /// `form.replied` with the submitted answer.
+    let formReply: Bool
+}
+
+/// Error payload carried by an opencode 2.x failed execution.
+///
+/// Mirrors the shape opencode emits on `session.execution.failed`:
+/// `{ type, message, status?, response?, retryAfterMs? }`.
+struct OpencodeExecutionError: Sendable, Equatable {
+    let type: String
+    let message: String
+    let status: Int?
+    let response: String?
+    let retryAfterMs: Int?
+}
+
 /// Normalised event surface — the only OpenCode events Nook currently cares about.
 ///
 /// Mirrors CodexSessionEvent so the two integrations share the same
@@ -83,6 +118,44 @@ enum OpencodeSessionEvent: Sendable {
     case permissionReplied(sessionId: String, requestId: String, reply: String)
     case serverPortReceived(sessionId: String, port: Int, version: String?, pid: Int?)
     case stop(sessionId: String, cwd: String)
+
+    // MARK: - opencode 2.x compatibility events
+    //
+    // The 1.x event surface cannot express a 2.x terminal outcome, a
+    // command-socket-only session, or an explicit removal. These events carry
+    // the information the plugin synthesised from the renamed 2.x vocabulary.
+    // See docs/specs/2026-06-17-opencode-v1.17-compatibility-matrix.md §4.1.
+
+    /// The plugin declared what the opencode instance can do.
+    ///
+    /// `protocol` is 2 for the renamed 2.x vocabulary. `commandSocketOnly`
+    /// means the instance exposes no HTTP server port, so prompts must go
+    /// through the command socket — it cannot be inferred from a missing
+    /// serverPort, because a 1.x TUI may also lack one. `formReply` says
+    /// whether `ctx.session.form.reply` is available for answering questions.
+    ///
+    /// The plugin sends this before the first compatible event of a session,
+    /// so the capability must be stashed by session id even if the session
+    /// itself is not registered yet.
+    case capabilitiesReceived(sessionId: String, cwd: String, pid: Int?, protocolVersion: Int, commandSocketOnly: Bool, formReply: Bool)
+
+    /// A 2.x execution ended in failure. `error` carries opencode's error
+    /// payload (type / message and optionally status, response, retryAfterMs).
+    /// A failed turn is a terminal outcome, but it is NOT a completion: the
+    /// user must not get a "done" notification for a failed run.
+    case executionFailed(sessionId: String, cwd: String, error: OpencodeExecutionError)
+
+    /// A 2.x execution was interrupted. `reason` is one of
+    /// "user" / "shutdown" / "superseded" / "inactivity"; the specific reason
+    /// goes to debug output and the status subtitle rather than becoming four
+    /// provider branches.
+    case executionInterrupted(sessionId: String, cwd: String, reason: String)
+
+    /// The session was genuinely deleted (opencode `session.deleted`). This is
+    /// the only removal source under decision B — `location.shutdown` marks a
+    /// session disconnected instead.
+    case sessionRemoved(sessionId: String, cwd: String, reason: String)
+
     // MARK: - Subagent events
     // All subagent events are scoped to the PARENT session — the adapter
     // already rewrites child session ids before emitting these. Subagent
