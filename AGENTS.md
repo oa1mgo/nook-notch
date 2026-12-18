@@ -67,6 +67,8 @@ Before changing opencode adapter: read the v1.17 compatibility matrix. The PRIMA
 
 **opencode 2.x is fully disconnected (measured 2.5.1, 2026-12-16)**: the plugin module contract changed (`default` must be `{ id, setup }`, not the v1 `server()` function), so `~/.config/opencode/plugins/nook` fails to load and Nook receives **zero** events. The whole event vocabulary was also renamed (`session.idle` → `session.execution.succeeded`, `message.part.*` → `session.text.*` / `session.tool.*`). See "opencode 2.x 实测" in the matrix before touching anything opencode-related.
 
+**2.x session 生命周期陷阱**：不要用 `SessionPhase.ended` 表示「断连但保留会话」——`recheckAllSessions` 每 3 秒把 `.ended` 直接 `removeSession`，且它是终态、无法恢复。决策 B（保留会话行）必须用**新的断连态**：可逆 + TTL 回收 + 断连时清 `host`/`hostResolvedForPid`。新增 case 时注意对 `SessionPhase` 穷举 switch 的文件有 5 个（`SessionPhaseHelpers` / `StatusIcons` / `SessionListView` / `PeekStatusResolver` / `KeyboardTargetResolver`），全都没有 `default`，漏改即编译失败。详见 matrix §4.3 与 §4.4。
+
 ## 4. Progress Tracking (Critical)
 
 Single PROGRESS.md in the project root. Not a per-commit ritual. Use the `/progressing` skill (source: `wuruofan/agent-skills`, installed at `~/.agents/skills/progressing` — replaces the old `progress-*` suite). Pick the right action by context:
