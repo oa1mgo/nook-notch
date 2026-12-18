@@ -100,6 +100,7 @@ class SessionMonitor: ObservableObject {
                 Self.logger.info("approvePermission: sending permission.reply to opencode requestId=\(requestId, privacy: .public) pid=\(session.pid ?? -1, privacy: .public) cwd=\(session.cwd, privacy: .public)")
                 OpencodeCommandSocket.shared.sendCommand([
                     "cmd": "permission.reply",
+                    "sessionId": sessionId,
                     "requestId": requestId,
                     "reply": "once",
                     "directory": session.cwd,
@@ -143,6 +144,7 @@ class SessionMonitor: ObservableObject {
 
             OpencodeCommandSocket.shared.sendCommand([
                 "cmd": "permission.reply",
+                "sessionId": sessionId,
                 "requestId": requestId,
                 "reply": always ? "always" : "once",
                 "directory": session.cwd,
@@ -165,6 +167,7 @@ class SessionMonitor: ObservableObject {
             if let requestId = permission.opencodeRequestId {
                 OpencodeCommandSocket.shared.sendCommand([
                     "cmd": "permission.reply",
+                    "sessionId": sessionId,
                     "requestId": requestId,
                     "reply": "reject",
                     "directory": session.cwd,

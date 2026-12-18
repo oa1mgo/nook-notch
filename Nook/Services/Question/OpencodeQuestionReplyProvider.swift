@@ -29,6 +29,13 @@ final class OpencodeQuestionReplyProvider: QuestionReplyProvider, @unchecked Sen
         // shard — the pid socket may be owned by a plugin load from another
         // project (see permission.reply note in opencode-plugin/index.js).
         let session = await SessionStore.shared.session(for: sessionId)
+        // opencode 2.x: the plugin declares whether ctx.session.form.reply is
+        // available. A capability that says formReply=false must fail loudly
+        // here instead of pretending the fire-and-forget write succeeded.
+        // 1.x sessions carry no capability and keep the legacy route.
+        if let capabilities = session?.opencodeCapabilities, !capabilities.formReply {
+            throw QuestionReplyError.unsupportedProvider
+        }
         let payload: [String: Any] = [
             "cmd": "question.reply",
             "sessionId": sessionId,

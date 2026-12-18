@@ -270,7 +270,9 @@ struct ChatView: View {
         if canSendMessages {
             switch session.provider {
             case .opencode:
-                if session.serverPort != nil {
+                if session.opencodeCapabilities?.commandSocketOnly == true {
+                    return "Message to \(name)... (⏎ send · ⌃F/⌃B scroll · ⌃G bottom)"
+                } else if session.serverPort != nil {
                     return "Message to \(name) via server... (⏎ send · ⌃F/⌃B scroll · ⌃G bottom)"
                 } else {
                     return "Message to \(name) via tmux... (⏎ send · ⌃F/⌃B scroll · ⌃G bottom)"
@@ -458,8 +460,11 @@ struct ChatView: View {
     private var canSendMessages: Bool {
         switch session.provider {
         case .opencode:
-            // OpenCode: tmux or server API
-            return (session.isInTmux && session.tty != nil) || session.serverPort != nil
+            // OpenCode: tmux, server API, or a 2.x command-socket-only
+            // instance (the prompt goes through the plugin's session.prompt).
+            return (session.isInTmux && session.tty != nil)
+                || session.serverPort != nil
+                || session.opencodeCapabilities?.commandSocketOnly == true
         case .claude, .codex, .cursor, .antigravity:
             // Other providers: tmux only
             return session.isInTmux && session.tty != nil
@@ -875,6 +880,21 @@ struct ChatView: View {
     }
 
     private func sendToOpenCode(_ text: String) async {
+        // opencode 2.x: no HTTP server port; the prompt goes through the
+        // plugin's command socket → ctx.session.prompt. Gated on the declared
+        // capability — serverPort == nil alone must not pick this path (a
+        // 1.x TUI may also lack a server port and needs tmux instead).
+        if session.opencodeCapabilities?.commandSocketOnly == true {
+            DebugLog.shared.write("[ChatView] send via session.prompt session=\(session.sessionId.prefix(12))")
+            OpencodeCommandSocket.shared.sendCommand([
+                "cmd": "session.prompt",
+                "sessionId": session.sessionId,
+                "text": text,
+                "directory": session.cwd,
+            ], pid: session.pid)
+            return
+        }
+
         // 优先 tmux（OpenCode TUI 模式下唯一可靠的通道）
         if session.isInTmux, let tty = session.tty,
            let target = await findTmuxTarget(tty: tty) {
