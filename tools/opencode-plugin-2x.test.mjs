@@ -475,6 +475,96 @@ const cleanups = [];
   stop();
 }
 
+// ============================================================================
+// 6) 30s busy heartbeat keeps long retry / compaction windows past the 90s
+//    quiet expiry (§4.1 session.retry.scheduled / compaction, §4.5 item 1)
+// ============================================================================
+{
+  const realSetInterval = globalThis.setInterval;
+  const realClearInterval = globalThis.clearInterval;
+  const realDateNow = Date.now;
+  let now = 1_700_000_000_000;
+  const intervals = [];
+  Date.now = () => now;
+  globalThis.setInterval = (fn, ms) => {
+    const handle = { fn, ms, cleared: false };
+    intervals.push(handle);
+    return handle;
+  };
+  globalThis.clearInterval = (h) => { if (h && typeof h === "object") h.cleared = true; };
+
+  try {
+    // --- retry.scheduled with `at` 5 minutes out ---
+    received.length = 0;
+    const dir = "/private/tmp/nook-verify/heartbeat-test";
+    const retryAt = now + 300_000;
+    const { ctx } = makeCtx(dir, [{
+      type: "session.retry.scheduled",
+      location: { directory: dir },
+      data: { sessionID: "ses_hb_retry", attempt: 1, at: retryAt },
+    }]);
+    const stop = await plugin.setup(ctx);
+    await settle();
+
+    assert.equal(byType("session.status").length, 1, "retry scheduled emits one status");
+    assert.equal(byType("session.status")[0].properties.status.type, "retry");
+    assert.equal(intervals.length, 1, "a heartbeat interval is registered");
+    assert.equal(intervals[0].ms, 30000, "heartbeat interval is 30s");
+
+    for (let i = 1; i <= 4; i++) {
+      now += 30000;
+      intervals[0].fn();
+      await settle();
+      const busy = byType("session.status").filter((p) => p.properties.status.type === "busy");
+      assert.equal(busy.length, i, `heartbeat #${i} emits busy after ${i * 30}s`);
+      assert.equal(intervals[0].cleared, false, "heartbeat stays alive before `at`");
+    }
+
+    // past `at`: the heartbeat must stop on its own and emit nothing more.
+    const busyBefore = byType("session.status").filter((p) => p.properties.status.type === "busy").length;
+    now = retryAt;
+    intervals[0].fn();
+    await settle();
+    assert.equal(intervals[0].cleared, true, "heartbeat clears itself at `at`");
+    assert.equal(
+      byType("session.status").filter((p) => p.properties.status.type === "busy").length,
+      busyBefore,
+      "no busy after `at`",
+    );
+    stop();
+
+    // --- compaction.started: immediate busy + 30s heartbeat ---
+    received.length = 0;
+    intervals.length = 0;
+    now = 1_700_000_500_000;
+    const dir2 = "/private/tmp/nook-verify/compaction-test";
+    const { ctx: ctx2 } = makeCtx(dir2, [{
+      type: "session.compaction.started",
+      location: { directory: dir2 },
+      data: { sessionID: "ses_hb_compact" },
+    }]);
+    const stop2 = await plugin.setup(ctx2);
+    await settle();
+    assert.equal(byType("session.status").length, 1, "compaction start refreshes liveness");
+    assert.equal(byType("session.status")[0].properties.status.type, "busy");
+    assert.equal(intervals.length, 1, "compaction starts a heartbeat");
+    assert.equal(intervals[0].ms, 30000);
+
+    for (let i = 2; i <= 3; i++) {
+      now += 30000;
+      intervals[0].fn();
+      await settle();
+      assert.equal(byType("session.status").length, i, `compaction heartbeat #${i - 1} emits busy`);
+    }
+    intervals[0].cleared = true; // release the timer before restoring the clock
+    stop2();
+  } finally {
+    Date.now = realDateNow;
+    globalThis.setInterval = realSetInterval;
+    globalThis.clearInterval = realClearInterval;
+  }
+}
+
 // --- teardown ---------------------------------------------------------------
 for (const stop of cleanups) {
   try { stop?.(); } catch {}
