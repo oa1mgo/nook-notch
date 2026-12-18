@@ -21,6 +21,8 @@ struct SessionPhaseHelpers {
             return TerminalColors.magenta
         case .idle, .ended:
             return TerminalColors.dim
+        case .disconnected:
+            return TerminalColors.dim
         }
     }
 
@@ -41,6 +43,8 @@ struct SessionPhaseHelpers {
             return "Idle"
         case .ended:
             return "Ended"
+        case .disconnected:
+            return "Disconnected"
         }
     }
 

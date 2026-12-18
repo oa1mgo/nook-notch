@@ -655,6 +655,8 @@ struct InstanceRow: View {
             return "Idle"
         case .ended:
             return "Ended"
+        case .disconnected:
+            return "Disconnected"
         }
     }
 
@@ -876,6 +878,10 @@ struct InstanceRow: View {
             // question view. 12pt mirrors the original speech bubble size.
             QuestionIndicatorIcon(size: 12, color: TerminalColors.amber)
         case .idle, .ended:
+            Circle()
+                .fill(Color.white.opacity(0.2))
+                .frame(width: 6, height: 6)
+        case .disconnected:
             Circle()
                 .fill(Color.white.opacity(0.2))
                 .frame(width: 6, height: 6)

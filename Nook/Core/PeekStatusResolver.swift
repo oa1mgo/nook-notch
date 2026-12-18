@@ -141,6 +141,8 @@ enum PeekStatusResolver {
             return true
         case .idle, .waitingForInput, .ended:
             return false
+        case .disconnected:
+            return false
         }
     }
 

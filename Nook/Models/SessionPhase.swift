@@ -183,6 +183,21 @@ enum SessionPhase: Sendable {
     /// Session has ended
     case ended
 
+    /// The provider process/service backing this session went away, but the
+    /// session row and its history are kept.
+    ///
+    /// This is deliberately NOT `.ended`: `SessionStore.recheckAllSessions()`
+    /// deletes any session whose phase is `.ended` (every 3 seconds), and
+    /// `.ended` is a terminal phase, so a session marked ended could neither
+    /// survive nor be revived.
+    ///
+    /// Used by opencode 2.x command-socket-only sessions, whose pid belongs to
+    /// the shared opencode daemon rather than to a user-owned process: the
+    /// daemon's lifetime is not the user's intent, so batch-removing sessions
+    /// on daemon exit would wipe the UI while the user never closed opencode.
+    /// See `docs/specs/2026-06-17-opencode-v1.17-compatibility-matrix.md` §4.3.
+    case disconnected
+
     // MARK: - State Machine Transitions
 
     /// Check if a transition to the target phase is valid
@@ -194,6 +209,17 @@ enum SessionPhase: Sendable {
 
         // Any state can transition to ended
         case (_, .ended):
+            return true
+
+        // Any live state can transition to disconnected. `.ended` stays
+        // terminal, so it is excluded above.
+        case (_, .disconnected):
+            return true
+
+        // A disconnected session can come back when its provider returns.
+        case (.disconnected, .processing):
+            return true
+        case (.disconnected, .idle):
             return true
 
         // Idle transitions
@@ -355,6 +381,7 @@ extension SessionPhase: Equatable {
             return ctx1 == ctx2
         case (.compacting, .compacting): return true
         case (.ended, .ended): return true
+        case (.disconnected, .disconnected): return true
         default: return false
         }
     }
@@ -379,6 +406,8 @@ extension SessionPhase: CustomStringConvertible {
             return "compacting"
         case .ended:
             return "ended"
+        case .disconnected:
+            return "disconnected"
         }
     }
 }

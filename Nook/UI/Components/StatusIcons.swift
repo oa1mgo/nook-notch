@@ -235,6 +235,8 @@ struct StatusIcon: View {
             RunningIcon(size: size)
         case .idle, .ended:
             IdleIcon(size: size)
+        case .disconnected:
+            IdleIcon(size: size)
         }
     }
 }

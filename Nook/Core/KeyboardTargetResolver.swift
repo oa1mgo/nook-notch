@@ -56,6 +56,7 @@ enum SessionListOrdering {
         case .waitingForApproval, .waitingForTerminalApproval, .processing, .compacting: return 0
         case .waitingForInput: return 1
         case .idle, .ended: return 2
+        case .disconnected: return 2
         }
     }
 }
