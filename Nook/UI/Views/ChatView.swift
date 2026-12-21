@@ -283,6 +283,9 @@ struct ChatView: View {
         } else {
             switch session.provider {
             case .opencode:
+                if session.phase == .disconnected {
+                    return "Session disconnected — continue it in opencode to reconnect"
+                }
                 // OpenCode has two ways to enable messaging: tmux (legacy)
                 // or the server API (started with --port). Surface both so
                 // users who don't tmux their agent know they have an option.
@@ -462,9 +465,15 @@ struct ChatView: View {
         case .opencode:
             // OpenCode: tmux, server API, or a 2.x command-socket-only
             // instance (the prompt goes through the plugin's session.prompt).
+            // A disconnected 2.x session has lost its service pid, so there is
+            // no command socket to route to — don't accept input that would be
+            // silently dropped while locally flipping the row to processing.
+            let commandSocketReady = session.opencodeCapabilities?.commandSocketOnly == true
+                && session.phase != .disconnected
+                && session.pid != nil
             return (session.isInTmux && session.tty != nil)
                 || session.serverPort != nil
-                || session.opencodeCapabilities?.commandSocketOnly == true
+                || commandSocketReady
         case .claude, .codex, .cursor, .antigravity:
             // Other providers: tmux only
             return session.isInTmux && session.tty != nil
@@ -859,40 +868,51 @@ struct ChatView: View {
         // prompt appears in the chat even if opencode's
         // message.part.updated(type=text) never reaches Nook.
         Task {
-            await sendToSession(text)
-            await SessionStore.shared.process(.opencodePromptSubmitted(
-                sessionId: sessionId, cwd: session.cwd, prompt: text
-            ))
+            let sent = await sendToSession(text)
+            if sent {
+                await SessionStore.shared.process(.opencodePromptSubmitted(
+                    sessionId: sessionId, cwd: session.cwd, prompt: text
+                ))
+            }
         }
     }
 
-    private func sendToSession(_ text: String) async {
+    /// Returns whether the message was dispatched to some channel. The local
+    /// optimistic user-prompt event must only fire on a dispatched send.
+    private func sendToSession(_ text: String) async -> Bool {
         switch session.provider {
         case .opencode:
-            await sendToOpenCode(text)
+            return await sendToOpenCode(text)
         case .claude, .codex, .cursor, .antigravity:
             await sendToTmux(text)
+            return true
         case .trae, .workbuddy, .minimax:
             // Desktop-only agents have no message-input API; the composer
             // never appears.
-            break
+            return false
         }
     }
 
-    private func sendToOpenCode(_ text: String) async {
+    private func sendToOpenCode(_ text: String) async -> Bool {
         // opencode 2.x: no HTTP server port; the prompt goes through the
         // plugin's command socket → ctx.session.prompt. Gated on the declared
         // capability — serverPort == nil alone must not pick this path (a
         // 1.x TUI may also lack a server port and needs tmux instead).
         if session.opencodeCapabilities?.commandSocketOnly == true {
-            DebugLog.shared.write("[ChatView] send via session.prompt session=\(session.sessionId.prefix(12))")
+            // A disconnected 2.x session cleared its pid; with no command
+            // socket the fire-and-forget write would be dropped silently.
+            guard session.phase != .disconnected, let pid = session.pid else {
+                DebugLog.shared.write("[ChatView] send FAILED: no live command socket session=\(session.sessionId.prefix(12)) pid=\(session.pid ?? -1)")
+                return false
+            }
+            DebugLog.shared.write("[ChatView] send via session.prompt session=\(session.sessionId.prefix(12)) pid=\(pid)")
             OpencodeCommandSocket.shared.sendCommand([
                 "cmd": "session.prompt",
                 "sessionId": session.sessionId,
                 "text": text,
                 "directory": session.cwd,
-            ], pid: session.pid)
-            return
+            ], pid: pid)
+            return true
         }
 
         // 优先 tmux（OpenCode TUI 模式下唯一可靠的通道）
@@ -900,16 +920,17 @@ struct ChatView: View {
            let target = await findTmuxTarget(tty: tty) {
             DebugLog.shared.write("[ChatView] send via tmux target=\(target) session=\(session.sessionId.prefix(12))")
             _ = await ToolApprovalHandler.shared.sendMessage(text, to: target)
-            return
+            return true
         }
 
         // fallback: server HTTP API（仅 opencode serve 模式）
         guard let port = session.serverPort else {
             DebugLog.shared.write("[ChatView] send FAILED: no tmux and no serverPort session=\(session.sessionId.prefix(12))")
-            return
+            return false
         }
         DebugLog.shared.write("[ChatView] send via server API port=\(port) session=\(session.sessionId.prefix(12))")
         await sendViaServerAPI(text: text, port: port)
+        return true
     }
 
     private func sendViaServerAPI(text: String, port: Int) async {
