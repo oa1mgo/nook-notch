@@ -565,6 +565,116 @@ const cleanups = [];
   }
 }
 
+// ============================================================================
+// 7) Shared-service broadcast: a non-owner subscription must not consume the
+//    replay guard before the owning location sees the same event
+// ============================================================================
+{
+  received.length = 0;
+  const tag = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+  const dirOwner = `${TMP}/owner-${tag}`;
+  const dirOther = `${TMP}/other-${tag}`;
+  fs.mkdirSync(dirOwner, { recursive: true });
+  fs.mkdirSync(dirOther, { recursive: true });
+  // On macOS TMP is /tmp/... while opencode's real event headers use the
+  // resolved /private/tmp/... path; ownership matching must see through it.
+  const realOwner = fs.realpathSync(dirOwner);
+  assert.notEqual(realOwner, dirOwner, "test expects /tmp vs /private/tmp alias");
+
+  const makeQueueCtx = (directory) => {
+    const calls = { permissionReply: [], formReply: [], formCancel: [], prompt: [] };
+    let queue = [];
+    let wake = null;
+    const ctx = {
+      location: { directory },
+      permission: { reply: async (a) => calls.permissionReply.push(a) },
+      session: {
+        form: { reply: async (a) => calls.formReply.push(a), cancel: async (a) => calls.formCancel.push(a) },
+        prompt: async (a) => calls.prompt.push(a),
+      },
+      event: {
+        subscribe: async function* ({ signal }) {
+          while (!signal?.aborted) {
+            if (queue.length === 0) {
+              await new Promise((resolve) => {
+                wake = resolve;
+                signal?.addEventListener("abort", () => resolve(), { once: true });
+              });
+              wake = null;
+            }
+            while (queue.length > 0) yield queue.shift();
+          }
+        },
+      },
+    };
+    return { ctx, calls, push: (ev) => { queue.push(ev); if (wake) wake(); } };
+  };
+
+  const owner = makeQueueCtx(dirOwner);
+  const other = makeQueueCtx(dirOther);
+  const stopOwner = await plugin.setup(owner.ctx);
+  const stopOther = await plugin.setup(other.ctx);
+  await waitFor(() => fs.existsSync(CMD_SOCK), "command socket for queue test");
+
+  const sessionId = `ses_broadcast_${tag}`;
+  const createdEvent = {
+    type: "session.created",
+    properties: {
+      id: `evt_created_${tag}`,
+      location: { directory: realOwner },
+      data: { sessionID: sessionId, title: "Broadcast test" },
+    },
+  };
+
+  // Non-owner is served first; it must drop the event WITHOUT marking its id
+  // seen, otherwise the real owner skips it as a duplicate.
+  other.push(createdEvent);
+  await sleep(60);
+  assert.equal(byType("session.created").length, 0, "non-owner must not forward session.created");
+  assert.equal(byType("opencode.capabilities").length, 0, "non-owner must not declare capabilities");
+
+  owner.push(createdEvent);
+  await waitFor(() => byType("session.created").length === 1, "owner session.created");
+  assert.equal(byType("opencode.capabilities").length, 1, "owner emits capabilities");
+  assert.ok(
+    received.findIndex((p) => p.type === "opencode.capabilities")
+      < received.findIndex((p) => p.type === "session.created"),
+    "capabilities must precede the first compatible event",
+  );
+  assert.equal(byType("session.created")[0].properties.sessionID, sessionId);
+  assert.equal(byType("session.created")[0].properties.info?.title, "Broadcast test");
+
+  // Location-less follow-up, broadcast to both again (non-owner first):
+  // ownership now resolves through sessionDir, so the owner still gets it.
+  const inboxEvent = {
+    type: "session.inbox.enqueued",
+    properties: {
+      id: `evt_inbox_${tag}`,
+      data: {
+        sessionID: sessionId,
+        inboxID: `inbox_${tag}`,
+        item: { type: "user", payload: { text: "hello after broadcast race" } },
+      },
+    },
+  };
+  other.push(inboxEvent);
+  await sleep(60);
+  assert.equal(byType("message.updated").length, 0, "non-owner must not forward inbox event");
+
+  owner.push(inboxEvent);
+  await waitFor(() => byType("message.updated").length === 1, "owner inbox message.updated");
+  const userMsg = byType("message.updated")[0];
+  assert.equal(userMsg.properties.info?.role, "user");
+  assert.equal(userMsg.properties.info?.id, `inbox_${tag}`);
+  const userText = byType("message.part.updated").find(
+    (p) => p.properties.part?.type === "text" && p.properties.part?.messageID === `inbox_${tag}`,
+  );
+  assert.equal(userText?.properties.part?.text, "hello after broadcast race");
+
+  stopOwner();
+  stopOther();
+}
+
 // --- teardown ---------------------------------------------------------------
 for (const stop of cleanups) {
   try { stop?.(); } catch {}

@@ -448,6 +448,18 @@ function v2Common(sessionId, cwd) {
   return { sessionID: sessionId, cwd, pid: INSTANCE_PID };
 }
 
+/// True when both paths refer to the same directory (macOS `/tmp` vs
+/// `/private/tmp` aliases resolve via realpath).
+function v2SameDir(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  try {
+    return fs.realpathSync(a) === fs.realpathSync(b);
+  } catch {
+    return false;
+  }
+}
+
 /// Split a 2.x bus event into { type, payload, data }.
 ///
 /// The subscribe stream has carried both an envelope with `properties` and a
@@ -591,7 +603,30 @@ async function handle2xEvent(ctx, ev) {
   const { type, payload, data } = v2EventParts(ev);
   if (!type) return;
 
+  const form = data.form && typeof data.form === "object" ? data.form : null;
+  const sessionId = (typeof data.sessionID === "string" && data.sessionID)
+    || (form && typeof form.sessionID === "string" && form.sessionID ? form.sessionID : null)
+    || null;
+
+  const eventDir = (payload?.location && payload.location.directory)
+    || (data.location && data.location.directory)
+    || (form && form.location && form.location.directory)
+    || null;
+  const ownDir = ctx?.location?.directory ?? null;
+  const sessionDir = sessionId ? (reg.sessionDir.get(sessionId) ?? null) : null;
+  const targetDir = eventDir ?? sessionDir;
+
+  // Cross-location broadcast: every subscription in the shared service sees
+  // every event, but only the instance owning the event's directory (or the
+  // session's cached directory when the event header has no location)
+  // translates it. This MUST run before the replay guard below: marking the
+  // id seen from a non-owner subscription would make the real owner later
+  // drop the event as a duplicate.
+  if (ownDir && targetDir && !v2SameDir(ownDir, targetDir)) return;
+
   // Replay guard — a reconnect may replay events we already forwarded.
+  // When ownership cannot be resolved (no location and session unseen), the
+  // first subscription to see the event wins and forwards it once.
   const eventId = payload?.id ?? ev?.id ?? null;
   if (eventId) {
     const now = Date.now();
@@ -603,26 +638,7 @@ async function handle2xEvent(ctx, ev) {
     reg.seenEventIds.set(eventId, now);
   }
 
-  const form = data.form && typeof data.form === "object" ? data.form : null;
-  const sessionId = (typeof data.sessionID === "string" && data.sessionID)
-    || (form && typeof form.sessionID === "string" && form.sessionID ? form.sessionID : null)
-    || null;
-
-  const eventDir = (payload?.location && payload.location.directory)
-    || (data.location && data.location.directory)
-    || (form && form.location && form.location.directory)
-    || null;
-  const ownDir = ctx?.location?.directory ?? null;
-
-  // Cross-location broadcast: only the instance owning the event's directory
-  // translates it, otherwise every location in the shared service would
-  // forward a copy.
-  const cwd = eventDir
-    ?? (sessionId ? reg.sessionDir.get(sessionId) ?? null : null)
-    ?? ownDir
-    ?? process.cwd();
-  if (ownDir && eventDir && eventDir !== ownDir) return;
-
+  const cwd = targetDir ?? ownDir ?? process.cwd();
   if (sessionId && cwd) reg.sessionDir.set(sessionId, cwd);
 
   const common = () => v2Common(sessionId, cwd);
@@ -1039,7 +1055,7 @@ async function handle2xEvent(ctx, ev) {
       const dir = eventDir ?? cwd;
       const known = [];
       for (const [sid, d] of reg.sessionDir.entries()) {
-        if (d === dir) known.push(sid);
+        if (v2SameDir(d, dir)) known.push(sid);
       }
       logDebug(`v2 location.shutdown dir=${dir} sessions=${known.length}`);
       for (const sid of known) {
