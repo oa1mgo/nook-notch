@@ -37,6 +37,15 @@ struct NotchView: View {
     // Session (`stableId`) pinned by the persistent live agent peek. Rotation
     // via ⌃⌘K advances from here; nil means the peek is not live.
     @State private var livePeekCursor: String?
+    // Sessions already shown during the current peek sequence. Rotation keys
+    // off this set instead of the cursor's index, so sessions that change
+    // `lastActivity` mid-sequence cannot reorder the cursor into the tail and
+    // close the peek before every session had a turn.
+    @State private var livePeekVisited: Set<String> = []
+    // Drives the 2s reading window for the live peek. Restarting the task on
+    // every show guarantees each session gets the full 2s, unlike a global
+    // periodic timer whose next tick may land immediately after a manual ⌃⌘K.
+    @State private var peekRotationTask: Task<Void, Never>?
     // Pending auto-expand for a permission prompt. Automated runners can
     // reply within a few milliseconds, so we wait briefly and re-validate
     // instead of flashing the notch open for an already-resolved request.
@@ -61,9 +70,6 @@ struct NotchView: View {
     // deepseek-v4-flash review caught this: body re-runs ~every state
     // change, each one starts a fresh publisher → no rotation.
     private let carouselTimer = Timer.publish(every: 2.0, on: .main, in: .common).autoconnect()
-    /// Drives the live agent peek carousel. Same 2s cadence as the header
-    /// icon carousel: every active agent gets one turn, then the peek closes.
-    private let peekRotationTimer = Timer.publish(every: 2.0, on: .main, in: .common).autoconnect()
     @AppStorage(AppSettings.notchAppearanceStyleKey) private var notchAppearanceStyleRaw = NotchAppearanceStyle.adaptiveArtwork.rawValue
     @AppStorage(AppSettings.musicEdgeGlowEnabledKey) private var musicEdgeGlowEnabled = false
     @AppStorage(AppSettings.musicAudioReactiveGlowEnabledKey) private var musicAudioReactiveGlowEnabled = false
@@ -278,9 +284,6 @@ struct NotchView: View {
             handleProcessingChange()
             handleWaitingForInputChange(instances)
             refreshLiveAgentPeek(instances)
-        }
-        .onReceive(peekRotationTimer) { _ in
-            advanceLiveAgentPeek()
         }
         .onChange(of: sessionMonitor.completionNotification) { _, notification in
             guard let notification else { return }
@@ -1152,7 +1155,7 @@ struct NotchView: View {
         case .opened, .popping:
             // Peek content is only rendered while closed. Drop it (and the
             // live cursor) so reopening the panel doesn't revive a stale one.
-            livePeekCursor = nil
+            clearLiveAgentPeekState()
             activityCoordinator.hidePeek()
             // A pending grace-window expansion must not reopen the panel
             // after the user already opened and dismissed it.
@@ -1619,8 +1622,8 @@ struct NotchView: View {
             isVisible = true
         } else {
             // Peek disappeared (manual dismiss or 3s auto-hide) — drop the
-            // live cursor so the next ⌃⌘K starts from the top again.
-            livePeekCursor = nil
+            // live cursor and visited set so the next ⌃⌘K starts over.
+            clearLiveAgentPeekState()
             // Let the normal visibility rules decide whether the notch
             // should stay on screen.
             handleProcessingChange()
@@ -1633,7 +1636,7 @@ struct NotchView: View {
         if isLiveAgentPeek {
             guard let target = PeekStatusResolver.next(
                 in: sessionMonitor.instances,
-                cursor: livePeekCursor
+                shown: livePeekVisited
             ) else {
                 hideLiveAgentPeek()
                 return
@@ -1666,6 +1669,7 @@ struct NotchView: View {
     private func showLiveAgentPeek(for session: SessionState) {
         guard viewModel.status == .closed else { return }
         livePeekCursor = session.stableId
+        livePeekVisited.insert(session.stableId)
         activityCoordinator.showPeek(
             type: .agentStatus,
             message: PeekStatusResolver.liveLabel(session),
@@ -1674,25 +1678,48 @@ struct NotchView: View {
             persistent: false,
             provider: session.provider
         )
+        startPeekRotation()
     }
 
-    /// Auto-advance the live agent peek on each 2s tick: show the next
-    /// active agent, and close the peek once the tail is reached. Single
-    /// agent sessions keep the plain 3s auto-hide (no rotation). Manual
-    /// ⌃⌘K keeps working on the same cursor (it closes at the tail too).
+    /// Auto-advance the live agent peek every 2s: show the next agent without a
+    /// turn yet, and close the peek once all of them had one. Single agent
+    /// sessions keep the plain 3s auto-hide (no rotation). Manual ⌃⌘K keeps
+    /// working on the same visited set (it closes when nothing is left).
     private func advanceLiveAgentPeek() {
         guard isLiveAgentPeek, viewModel.status == .closed else { return }
         let instances = sessionMonitor.instances
         guard PeekStatusResolver.activeSessions(in: instances).count > 1 else { return }
-        guard let target = PeekStatusResolver.next(in: instances, cursor: livePeekCursor) else {
+        guard let target = PeekStatusResolver.next(in: instances, shown: livePeekVisited) else {
             hideLiveAgentPeek()
             return
         }
         showLiveAgentPeek(for: target.session)
     }
 
-    private func hideLiveAgentPeek() {
+    /// Restart the 2s reading window. Called on every show (auto or manual) so
+    /// the window is measured from when the session actually became visible;
+    /// a global periodic tick could fire right after a manual advance and cut
+    /// the first session down to a few milliseconds.
+    private func startPeekRotation() {
+        peekRotationTask?.cancel()
+        peekRotationTask = Task { @MainActor in
+            while !Task.isCancelled, isLiveAgentPeek {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled, isLiveAgentPeek else { return }
+                advanceLiveAgentPeek()
+            }
+        }
+    }
+
+    private func clearLiveAgentPeekState() {
+        peekRotationTask?.cancel()
+        peekRotationTask = nil
         livePeekCursor = nil
+        livePeekVisited.removeAll()
+    }
+
+    private func hideLiveAgentPeek() {
+        clearLiveAgentPeekState()
         activityCoordinator.hidePeek()
     }
 
@@ -1707,6 +1734,9 @@ struct NotchView: View {
         }
         if livePeekCursor != target.session.stableId {
             livePeekCursor = target.session.stableId
+            // The previous session ended and the peek fell back to this one;
+            // count it as shown so rotation does not resurface it later.
+            livePeekVisited.insert(target.session.stableId)
         }
         let message = PeekStatusResolver.liveLabel(target.session)
         let provider = target.session.provider

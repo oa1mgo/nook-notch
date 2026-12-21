@@ -118,19 +118,17 @@ enum PeekStatusResolver {
         return Target(session: first)
     }
 
-    /// Rotation path: advance to the next session; past the tail returns nil
-    /// so the caller can close the peek. A nil/stale cursor starts over.
-    static func next(in instances: [SessionState], cursor: String?) -> Target? {
+    /// Rotation path: return the most relevant session that has not been shown
+    /// yet; nil means every active session had a turn and the peek can close.
+    /// Progress is tracked by session id rather than by the cursor's index,
+    /// because `activeSessions` re-sorts on `lastActivity` and a tool event can
+    /// otherwise move an unseen session ahead of the cursor.
+    static func next(in instances: [SessionState], shown: Set<String>) -> Target? {
         let active = activeSessions(in: instances)
-        guard let first = active.first else { return nil }
-        guard let cursor,
-              let index = active.firstIndex(where: { $0.stableId == cursor })
-        else {
-            return Target(session: first)
+        guard let target = active.first(where: { !shown.contains($0.stableId) }) else {
+            return nil
         }
-        let nextIndex = index + 1
-        guard active.indices.contains(nextIndex) else { return nil }
-        return Target(session: active[nextIndex])
+        return Target(session: target)
     }
 
     // MARK: - Helpers
