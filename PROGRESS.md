@@ -12,6 +12,11 @@
 - [2026-09-22] createMinimalConfig JSON 备份 — 损坏时直接覆盖原文件。Done when: 覆盖前存在 backup 逻辑
 - [2026-09-22] yabai 缺失 UX 提示 — fallback 可用但精度低且无提示。Done when: 设置页说明或失败一次性提示落地
 
+- [2026-12-18] opencode 2.x 迁移（断链已实测）— 2.5.1 插件加载失败 + 事件词表整体重命名，Nook 零事件；契约已定（双形态单文件 + 插件层翻译 + Swift 侧 17 文件改动 §4.4，含断连态）。Done when: 2.x 真机会话/工具/权限全链路可用且 1.19 不回归。Detail: docs/specs/2026-06-17-opencode-v1.17-compatibility-matrix.md
+- [2026-12-15] agent provider 分层重构（spec 定稿，未开工）— 4 层共享实现 + ProviderProfile 注册表，Phase 0→5. Done when: Phase 1（SessionLivenessPolicy）合入且全量测试绿. Detail: docs/specs/2026-12-15-agent-provider-layer-refactor.md
+- [2026-11-27] opencode session-end recovery — 分支 12 commits，207 测试全绿 + 真机 log 验证 turn-end / permission.replied / 静默兜底。Done when: PR 合入 upstream/main。Detail: docs/superpowers/plans/2026-10-23-opencode-session-end-recovery.md
+
+
 ## Verify
 - [2026-12-07] WorkBuddy hook 接入（第 7 个 provider）— `~/.workbuddy/settings.json` 顶层 hooks（Claude schema，无 matcher），bridge 注入 `origin: "workbuddy"` 区分 Claude/Cursor；7 事件适配（PostToolUseFailure → stop status=error）、ChatItem 流、teal 图标（#0FB99B）、通用 external-agent 底栏；installer 保留用户 sync-agents-skills.sh 且幂等；342 测试全绿（新增 WorkBuddyAdapterTests 14 项）。Awaiting: 真机验证 WorkBuddy hooks 实际触发（另：hooks 是否在沙箱内执行未确证）与工具流/Stop/通知/ChatView。Detail: Nook/Services/Hooks/WorkBuddyHookInstaller.swift
 - [2026-12-04] Trae hook 接入 — provider/icon/installer（CN+intl、matcher 用正则 `.*`）/6 事件适配/ChatView 仅「Open Trae」；328 测试全绿（新增 TraeAdapterTests 9 项）。Awaiting: Trae Settings > Hooks 启用（默认「沙箱运行」实测可连 /tmp/nook.sock，无需切本地自动运行），真机验证工具流/Stop/通知/ChatView。Detail: Nook/Services/Hooks/TraeHookInstaller.swift
@@ -21,6 +26,12 @@
 - [2026-09-24] session list Y/N/A shortcuts — N 已确认可响应。Awaiting: Esc 不关 notch、2+ pending 高亮、通知不抢焦点
 - [2026-09-22] Ctrl+R 打开 question panel — session list + chat view 双路径。Awaiting: 用户手测
 - [2026-09-22] permission Y/N/A + auto-expand — log 证实 asked→expand→replied 全链路。Awaiting: 用户手感/视觉确认
+
+- [2026-12-10] agent permission 回执 / Open 动作统一 — PromptActionResolver 统一能力判定、SessionOpener 统一 terminal/desktop 降级、⌃R 唯一 owner。Awaiting: 真机四路径手测 + Antigravity 宿主链路实测。Detail: docs/specs/2026-12-09-agent-permission-reply-and-open-action.md
+- [2026-12-07] WorkBuddy hook 接入（第 7 个 provider）— installer 幂等、7 事件适配（PostToolUseFailure→stop error）、ChatItem 流、teal 图标。Awaiting: 真机验证 hooks 触发与工具流/Stop/通知。Detail: Nook/Services/Hooks/WorkBuddyHookInstaller.swift
+- [2026-12-04] Trae hook 接入 — provider/icon/installer（CN+intl，matcher 用正则）、6 事件适配。Awaiting: 真机验证工具流/Stop/通知/ChatView。Detail: Nook/Services/Hooks/TraeHookInstaller.swift
+- [2026-12-03] peek agent live 状态 + 多 Agent 轮换 — commit 89ca921/c140b59/f3f4ff2，Resolver 16 单测全绿。Awaiting: 真机手测单/多 Agent 轮换、标题显示、3s 收回。Detail: docs/specs/2026-12-01-peek-agent-live-status.md
+
 
 ## Paused
 - question Phase 2 Claude/Codex/Cursor inline 回答 — 等 Claude Code 装机。Restart: docs/specs/2026-09-02-question-tool-notch-prompt-design.md
