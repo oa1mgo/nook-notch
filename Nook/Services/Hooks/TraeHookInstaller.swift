@@ -27,10 +27,15 @@ struct TraeHookInstaller {
         ("Notification", nil),
     ]
 
-    static func installIfNeeded(directories: [URL] = AgentPathsResolver.traeDirectories) {
+    /// - Returns: `true` when every directory was configured, `false` when an
+    ///   existing hooks.json could not be read or parsed (left untouched).
+    @discardableResult
+    static func installIfNeeded(directories: [URL] = AgentPathsResolver.traeDirectories) -> Bool {
+        var installed = true
         for directory in directories {
-            install(in: directory)
+            installed = install(in: directory) && installed
         }
+        return installed
     }
 
     static func uninstall(directories: [URL] = AgentPathsResolver.traeDirectories) {
@@ -45,14 +50,14 @@ struct TraeHookInstaller {
 
     // MARK: - Per-directory work
 
-    private static func install(in directory: URL) {
+    private static func install(in directory: URL) -> Bool {
         let hooksDir = directory.appendingPathComponent("hooks")
         let bridgeScript = hooksDir.appendingPathComponent(bridgeScriptName)
         let hooksFile = directory.appendingPathComponent("hooks.json")
 
         try? FileManager.default.createDirectory(at: hooksDir, withIntermediateDirectories: true)
         installBridgeScript(at: bridgeScript)
-        installHooksConfiguration(hooksFile: hooksFile, bridgeScript: bridgeScript)
+        return installHooksConfiguration(hooksFile: hooksFile, bridgeScript: bridgeScript)
     }
 
     private static func uninstall(in directory: URL) {
@@ -156,11 +161,11 @@ struct TraeHookInstaller {
 
     // MARK: - hooks.json
 
-    private static func installHooksConfiguration(hooksFile: URL, bridgeScript: URL) {
-        var json: [String: Any] = [:]
-        if let data = try? Data(contentsOf: hooksFile),
-           let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            json = existing
+    /// - Returns: `false` when the existing file is unreadable or malformed, in
+    ///   which case it is left untouched instead of being overwritten.
+    private static func installHooksConfiguration(hooksFile: URL, bridgeScript: URL) -> Bool {
+        guard case .success(var json) = HookConfigFile.loadOrStart(hooksFile) else {
+            return false
         }
 
         json["version"] = json["version"] ?? 1
@@ -197,6 +202,7 @@ struct TraeHookInstaller {
 
         json["hooks"] = hooks
         writeHooksJSON(json, to: hooksFile)
+        return true
     }
 
     /// Returns the cleaned entry array, or nil when nothing remains.

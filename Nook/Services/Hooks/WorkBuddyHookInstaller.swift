@@ -30,10 +30,15 @@ struct WorkBuddyHookInstaller {
         "Notification",
     ]
 
-    static func installIfNeeded(directories: [URL] = AgentPathsResolver.workbuddyDirectories) {
+    /// - Returns: `true` when every directory was configured, `false` when an
+    ///   existing settings.json could not be read or parsed (left untouched).
+    @discardableResult
+    static func installIfNeeded(directories: [URL] = AgentPathsResolver.workbuddyDirectories) -> Bool {
+        var installed = true
         for directory in directories {
-            install(in: directory)
+            installed = install(in: directory) && installed
         }
+        return installed
     }
 
     static func uninstall(directories: [URL] = AgentPathsResolver.workbuddyDirectories) {
@@ -48,14 +53,14 @@ struct WorkBuddyHookInstaller {
 
     // MARK: - Per-directory work
 
-    private static func install(in directory: URL) {
+    private static func install(in directory: URL) -> Bool {
         let hooksDir = directory.appendingPathComponent("hooks")
         let bridgeScript = hooksDir.appendingPathComponent(bridgeScriptName)
         let settingsFile = directory.appendingPathComponent(settingsFileName)
 
         try? FileManager.default.createDirectory(at: hooksDir, withIntermediateDirectories: true)
         installBridgeScript(at: bridgeScript)
-        installHooksConfiguration(settingsFile: settingsFile, bridgeScript: bridgeScript)
+        return installHooksConfiguration(settingsFile: settingsFile, bridgeScript: bridgeScript)
     }
 
     private static func uninstall(in directory: URL) {
@@ -159,11 +164,12 @@ struct WorkBuddyHookInstaller {
 
     // MARK: - settings.json
 
-    private static func installHooksConfiguration(settingsFile: URL, bridgeScript: URL) {
-        var json: [String: Any] = [:]
-        if let data = try? Data(contentsOf: settingsFile),
-           let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            json = existing
+    /// - Returns: `false` when the existing file is unreadable or malformed, in
+    ///   which case it is left untouched instead of being overwritten (this file
+    ///   also holds unrelated WorkBuddy settings).
+    private static func installHooksConfiguration(settingsFile: URL, bridgeScript: URL) -> Bool {
+        guard case .success(var json) = HookConfigFile.loadOrStart(settingsFile) else {
+            return false
         }
 
         var hooks = json["hooks"] as? [String: Any] ?? [:]
@@ -193,6 +199,7 @@ struct WorkBuddyHookInstaller {
 
         json["hooks"] = hooks
         writeSettingsJSON(json, to: settingsFile)
+        return true
     }
 
     /// Returns the cleaned entry array, or nil when nothing remains.

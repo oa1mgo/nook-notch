@@ -740,29 +740,29 @@ struct AgentSettingsView: View {
             if currentlyOn {
                 TraeHookInstaller.uninstall()
                 traeHooksInstalled = false
-            } else {
-                TraeHookInstaller.installIfNeeded()
+                AppSettings.traeHooksEnabled = false
+            } else if TraeHookInstaller.installIfNeeded() {
                 traeHooksInstalled = true
+                AppSettings.traeHooksEnabled = true
             }
-            AppSettings.traeHooksEnabled = !currentlyOn
         case .workbuddy:
             if currentlyOn {
                 WorkBuddyHookInstaller.uninstall()
                 workBuddyHooksInstalled = false
-            } else {
-                WorkBuddyHookInstaller.installIfNeeded()
+                AppSettings.workBuddyHooksEnabled = false
+            } else if WorkBuddyHookInstaller.installIfNeeded() {
                 workBuddyHooksInstalled = true
+                AppSettings.workBuddyHooksEnabled = true
             }
-            AppSettings.workBuddyHooksEnabled = !currentlyOn
         case .minimax:
             if currentlyOn {
                 MiniMaxHookInstaller.uninstall()
                 minimaxHooksInstalled = false
-            } else {
-                MiniMaxHookInstaller.installIfNeeded()
+                AppSettings.minimaxHooksEnabled = false
+            } else if MiniMaxHookInstaller.installIfNeeded() {
                 minimaxHooksInstalled = true
+                AppSettings.minimaxHooksEnabled = true
             }
-            AppSettings.minimaxHooksEnabled = !currentlyOn
         }
     }
 
