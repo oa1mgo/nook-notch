@@ -1852,21 +1852,6 @@ struct NotchView: View {
         livePeekVisited.removeAll()
     }
 
-    /// Auto-advance the live agent peek on each 2s tick: show the next
-    /// active agent, and close the peek once the tail is reached. Single
-    /// agent sessions keep the plain 3s auto-hide (no rotation). Manual
-    /// ⌃⌘K keeps working on the same cursor (it closes at the tail too).
-    private func advanceLiveAgentPeek() {
-        guard isLiveAgentPeek, viewModel.status == .closed else { return }
-        let instances = sessionMonitor.instances
-        guard PeekStatusResolver.activeSessions(in: instances).count > 1 else { return }
-        guard let target = PeekStatusResolver.next(in: instances, cursor: livePeekCursor) else {
-            hideLiveAgentPeek()
-            return
-        }
-        showLiveAgentPeek(for: target.session)
-    }
-
     private func hideLiveAgentPeek() {
         clearLiveAgentPeekState()
         activityCoordinator.hidePeek()
