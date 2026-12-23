@@ -28,6 +28,9 @@ struct ChatView: View {
     @State private var previousHistoryCount: Int = 0
     @State private var isBottomVisible: Bool = true
     @State private var focusErrorMessage: String? = nil
+    /// Shown under the Open bar when the launch/focus attempt fails, so the
+    /// button never looks like it did nothing.
+    @State private var openErrorMessage: String? = nil
 
     @FocusState private var isInputFocused: Bool
 
@@ -633,34 +636,44 @@ struct ChatView: View {
         case .terminal: label = "Open Terminal"
         }
         let tint = SessionLoadingStyle.tint(for: session.provider)
-        return HStack(spacing: 8) {
-            Spacer(minLength: 8)
+        return VStack(spacing: 4) {
+            HStack(spacing: 8) {
+                Spacer(minLength: 8)
 
-            Button {
-                open(destination)
-            } label: {
-                HStack(spacing: 8) {
-                    AgentIcon(provider: session.provider, size: 15, color: tint)
-                    Text(label)
-                        .font(.system(size: 12, weight: .medium))
-                    Text("⌘O")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(primaryTextColor.opacity(0.5))
+                Button {
+                    open(destination)
+                } label: {
+                    HStack(spacing: 8) {
+                        AgentIcon(provider: session.provider, size: 15, color: tint)
+                        Text(label)
+                            .font(.system(size: 12, weight: .medium))
+                        Text("⌘O")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(primaryTextColor.opacity(0.5))
+                    }
+                    .foregroundColor(primaryTextColor)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14)
+                            .fill(Color.white.opacity(0.08))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                    )
                 }
-                .foregroundColor(primaryTextColor)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 14)
-                        .fill(Color.white.opacity(0.08))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14)
-                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
-                )
+                .buttonStyle(.plain)
+                .keyboardShortcut("o", modifiers: .command)
             }
-            .buttonStyle(.plain)
-            .keyboardShortcut("o", modifiers: .command)
+
+            if let openErrorMessage {
+                Text(openErrorMessage)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(TerminalColors.amber)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
@@ -683,9 +696,23 @@ struct ChatView: View {
     }
 
     private func open(_ destination: SessionOpenDestination) {
+        // Clear any previous failure before retrying.
+        openErrorMessage = nil
+        let targetName: String
+        switch destination {
+        case .app(let target): targetName = target.appName
+        case .terminal: targetName = "terminal"
+        }
         Task { @MainActor in
             let opened = await SessionOpener.live.open(destination)
-            if opened { viewModel.notchClose(restorePreviousApp: false) }
+            if opened {
+                viewModel.notchClose(restorePreviousApp: false)
+            } else {
+                // Keep the notch open and say why: a silently dead button is
+                // indistinguishable from a slow launch.
+                DebugLog.shared.write("[chat] open failed destination=\(destination)")
+                openErrorMessage = "Couldn't open \(targetName). Launch it manually."
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 # Progress · managed by `progressing` skill
 
-> Last updated: 2026-12-22
+> Last updated: 2026-12-23
 
 > 一条目一行；详情在各自 spec/plan/debug 文件（见 `Detail:`）。手动编辑会破坏格式契约 —— 改完请跑格式闸门。
 
@@ -31,6 +31,7 @@
 - [2026-12-07] WorkBuddy hook 接入（第 7 个 provider）— installer 幂等、7 事件适配（PostToolUseFailure→stop error）、ChatItem 流、teal 图标。Awaiting: 真机验证 hooks 触发与工具流/Stop/通知。Detail: Nook/Services/Hooks/WorkBuddyHookInstaller.swift
 - [2026-12-04] Trae hook 接入 — provider/icon/installer（CN+intl，matcher 用正则）、6 事件适配。Awaiting: 真机验证工具流/Stop/通知/ChatView。Detail: Nook/Services/Hooks/TraeHookInstaller.swift
 - [2026-12-03] peek agent live 状态 + 多 Agent 轮换 — commit 89ca921/c140b59/f3f4ff2，Resolver 16 单测全绿。Awaiting: 真机手测单/多 Agent 轮换、标题显示、3s 收回。Detail: docs/specs/2026-12-01-peek-agent-live-status.md
+- [2026-12-23] PR #26 review 修复 — 插件 capabilities 可恢复（socket inode 变即重发 + send 返回投递结果）、三 installer 读失败不覆写、cwd 重建保留 capabilities/serverPort、等待态遇 failed/非 shutdown interrupted 回 idle、`.disconnected` 行可手动归档、question 能力补 formReply、6 项 Minor（SessionEnd 工具标 interrupted / ps 失败→unknown / host 查询复用 in-flight / Open 失败提示 / 问答补到 requestId 后仍自动展开）；433 测试 + 插件 685 断言全绿。Awaiting: 推送回 review + 真机确认设置页安装失败开关回弹与 Open 失败提示文案
 
 
 ## Paused

@@ -45,6 +45,10 @@ struct NotchView: View {
     // Reused across requests so every request gets its own grace window.
     @State private var permissionAutoExpandDeadline: Date?
     @State private var previousWaitingForInputIds: Set<String> = []
+    /// Stable ids that were already answerable-question sessions on the last
+    /// pass. A 1.x question can be announced in two events (waiting state
+    /// first, `requestId` + options later), so "newly waiting" alone misses it.
+    @State private var previousAnswerableQuestionIds: Set<String> = []
     @State private var previousCompletionNotificationMarkers: [String: Date] = [:]
     @State private var waitingForInputTimestamps: [String: Date] = [:]  // sessionId -> when it entered waitingForInput
     @State private var isVisible: Bool = false
@@ -1420,6 +1424,13 @@ struct NotchView: View {
         let newlyWaitingSessions = waitingForInputSessions.filter { newWaitingIds.contains($0.stableId) }
         let newlyCompletedSessions = newlyWaitingSessions + newCompletionSessions
 
+        // Sessions answerable right now that were not answerable on the previous
+        // pass. A 1.x question can arrive in two events (waiting state first,
+        // `requestId` + options later), and only the second one is answerable.
+        let answerableQuestionSessions = instances.filter { canEnterQuestion($0) }
+        let newlyAnswerableIds = Set(answerableQuestionSessions.map(\.stableId))
+            .subtracting(previousAnswerableQuestionIds)
+
         // Bounce the notch when a session newly enters waiting-for-input or emits a completion marker.
         if !newlyCompletedSessions.isEmpty {
             let debugContext = newlyCompletedSessions
@@ -1427,18 +1438,21 @@ struct NotchView: View {
                 .joined(separator: ",")
             playNotificationSoundIfNeeded(forPids: newlyCompletedSessions.map(\.pid), debugContext: debugContext)
             triggerNotificationBounce()
+        }
 
-            // Question auto-expand: newly-waiting session carrying an actual
-            // AskUserQuestion context → open notch + push question panel.
-            // Skip if the user is already looking at a waiting chat session.
-            if let questionSession = newlyWaitingSessions
-                .filter({ canEnterQuestion($0) })
-                .max(by: { $0.lastActivity < $1.lastActivity }),
-                !isCurrentlyViewingWaitingChat,
-                !isAlreadyShowingQuestion(for: questionSession) {
-                enterQuestionPanel(for: questionSession)
-            }
+        // Question auto-expand: a session carrying an actual AskUserQuestion
+        // context → open notch + push question panel. Candidates are both the
+        // newly-waiting sessions and any session that only just became
+        // answerable. Skip if the user is already looking at a waiting chat.
+        let questionCandidates = newlyWaitingSessions.filter { canEnterQuestion($0) }
+            + answerableQuestionSessions.filter { newlyAnswerableIds.contains($0.stableId) }
+        if let questionSession = questionCandidates.max(by: { $0.lastActivity < $1.lastActivity }),
+           !isCurrentlyViewingWaitingChat,
+           !isAlreadyShowingQuestion(for: questionSession) {
+            enterQuestionPanel(for: questionSession)
+        }
 
+        if !newlyCompletedSessions.isEmpty {
             // Schedule hiding the checkmark after 30 seconds
             DispatchQueue.main.asyncAfter(deadline: .now() + displayDuration) { [self] in
                 // Trigger a UI update to re-evaluate hasWaitingForInput
@@ -1454,6 +1468,7 @@ struct NotchView: View {
         }
 
         previousWaitingForInputIds = currentIds
+        previousAnswerableQuestionIds = Set(answerableQuestionSessions.map(\.stableId))
         previousCompletionNotificationMarkers = currentCompletionMarkers
 
         handleProcessingChange()

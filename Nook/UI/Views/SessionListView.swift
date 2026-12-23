@@ -834,7 +834,12 @@ struct InstanceRow: View {
                         }
                     }
 
-                    if session.phase == .idle || session.phase == .waitingForInput {
+                    // A `.disconnected` row (opencode 2.x daemon gone, decision B)
+                    // keeps its history and has no live prompt, so manual archive
+                    // is the only way to clear it before the 24h TTL.
+                    if session.phase == .idle
+                        || session.phase == .waitingForInput
+                        || session.phase == .disconnected {
                         IconButton(icon: "archivebox") {
                             onArchive()
                         }
