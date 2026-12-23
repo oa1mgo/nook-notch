@@ -324,4 +324,92 @@ final class SessionStoreOpencodeDisconnectedTests: XCTestCase {
         let session = await store.session(for: "removed")
         XCTAssertNil(session, "genuine session.deleted removes the session immediately")
     }
+
+    // MARK: - waiting-state terminal outcomes
+
+    /// A failed turn must leave `.waitingForInput`: no answer can arrive after
+    /// the run died, and that phase has no quiet-expiry timer.
+    func testFailedTurnExitsWaitingForInput() async {
+        let store = SessionStore.shared
+        await store.resetForTesting()
+        await makeSession(store, id: "wait-failed")
+        await store.process(.opencodeWaitingForUserInput(
+            sessionId: "wait-failed", cwd: "/tmp/proj",
+            toolUseId: "tool-1",
+            questions: [QuestionItem(
+                question: "Proceed?",
+                header: nil,
+                options: [QuestionOption(label: "Yes", description: nil)],
+                multiple: false,
+                custom: true
+            )],
+            requestId: "que_1"
+        ))
+        var session = await store.session(for: "wait-failed")
+        XCTAssertEqual(session?.phase, .waitingForInput)
+        XCTAssertNotNil(session?.pendingQuestionContext)
+
+        await store.process(.opencodeStoppedWithOutcome(
+            sessionId: "wait-failed", cwd: "/tmp/proj",
+            outcome: .failed(OpencodeExecutionError(
+                type: "provider.no-route", message: "no route", status: nil,
+                response: nil, retryAfterMs: nil
+            ))
+        ))
+
+        session = await store.session(for: "wait-failed")
+        XCTAssertEqual(session?.phase, .idle)
+        XCTAssertNil(session?.pendingQuestionContext, "a dead question must not stay answerable")
+        XCTAssertNil(session?.promptMeta)
+    }
+
+    /// Same for a user interruption while an approval prompt is pending.
+    func testUserInterruptedTurnExitsWaitingForApproval() async {
+        let store = SessionStore.shared
+        await store.resetForTesting()
+        await makeSession(store, id: "wait-approval")
+        await store.process(.opencodePermissionRequested(
+            sessionId: "wait-approval", cwd: "/tmp/proj",
+            permission: "bash", requestId: "per_1", toolUseId: "tool-2",
+            input: [:], inputSummary: "rm -rf build", alwaysPatterns: []
+        ))
+        var session = await store.session(for: "wait-approval")
+        XCTAssertTrue(session?.phase.isWaitingForApproval == true)
+
+        await store.process(.opencodeStoppedWithOutcome(
+            sessionId: "wait-approval", cwd: "/tmp/proj", outcome: .interrupted(reason: "user")
+        ))
+
+        session = await store.session(for: "wait-approval")
+        XCTAssertEqual(session?.phase, .idle)
+        XCTAssertNil(session?.activePermission)
+    }
+
+    /// A plain duplicate `.stop` while waiting must NOT clobber the phase —
+    /// only failure/interruption may end a waiting state.
+    func testCompletedStopKeepsWaitingForInput() async {
+        let store = SessionStore.shared
+        await store.resetForTesting()
+        await makeSession(store, id: "wait-completed")
+        await store.process(.opencodeWaitingForUserInput(
+            sessionId: "wait-completed", cwd: "/tmp/proj",
+            toolUseId: "tool-3",
+            questions: [QuestionItem(
+                question: "Proceed?",
+                header: nil,
+                options: [QuestionOption(label: "Yes", description: nil)],
+                multiple: false,
+                custom: true
+            )],
+            requestId: "que_2"
+        ))
+
+        await store.process(.opencodeStoppedWithOutcome(
+            sessionId: "wait-completed", cwd: "/tmp/proj", outcome: .completed
+        ))
+
+        let session = await store.session(for: "wait-completed")
+        XCTAssertEqual(session?.phase, .waitingForInput)
+        XCTAssertEqual(session?.pendingQuestionContext?.requestId, "que_2")
+    }
 }

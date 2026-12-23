@@ -141,7 +141,7 @@ struct MiniMaxSessionStateReducer {
         session.lastActivity = now
         session.phase = .idle
         session.completionNotificationAt = (hasError || isSessionEnd) ? nil : now
-        finishDanglingTools(in: &session, hasError: hasError)
+        finishDanglingTools(in: &session, hasError: hasError, isSessionEnd: isSessionEnd)
         session.toolTracker.inProgress.removeAll()
 
         return Result(
@@ -199,8 +199,14 @@ struct MiniMaxSessionStateReducer {
         )
     }
 
-    private nonisolated static func finishDanglingTools(in session: inout SessionState, hasError: Bool) {
-        let terminalStatus: ToolStatus = hasError ? .error : .success
+    private nonisolated static func finishDanglingTools(
+        in session: inout SessionState,
+        hasError: Bool,
+        isSessionEnd: Bool
+    ) {
+        // A failed turn errors; a quit mid-turn never completed its tools, so it
+        // must not paint them as successes either.
+        let terminalStatus: ToolStatus = hasError ? .error : (isSessionEnd ? .interrupted : .success)
 
         for index in session.chatItems.indices {
             guard case .toolCall(var tool) = session.chatItems[index].type,

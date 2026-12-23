@@ -46,7 +46,12 @@ struct DesktopHostDetector: Sendable {
         var depth = 0
 
         while current > 1, depth < 24 {
-            guard let info = tree[current] else { break }
+            guard let info = tree[current] else {
+                // Nothing known about the starting pid means the ancestry probe
+                // itself failed (`ps` unavailable, transient error). That is not
+                // evidence of a terminal — say so and let the caller fall back.
+                return depth == 0 ? .unknown : .terminal
+            }
 
             if let bundleURL = Self.appBundleURL(inCommand: info.command) {
                 let name = bundleURL.deletingPathExtension().lastPathComponent.lowercased()

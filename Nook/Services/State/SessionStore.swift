@@ -238,6 +238,10 @@ actor SessionStore {
     /// In-flight resolution tokens; a newer resolution for the same session
     /// invalidates the older result.
     private var hostResolutionTokens: [String: UUID] = [:]
+    /// sessionId → pid currently being probed. `publishState()` runs on every
+    /// mutation, so without this a session awaiting its first `ps` result would
+    /// re-spawn the ancestry walk with each publish.
+    private var hostResolutionInFlight: [String: Int] = [:]
 
     // MARK: - Initialization
 
@@ -1159,7 +1163,10 @@ actor SessionStore {
                 provider: session.provider,
                 cwd: cwd,
                 pid: session.pid, tty: session.tty, isInTmux: session.isInTmux,
+                serverPort: session.serverPort,
                 host: session.host, hostResolvedForPid: session.hostResolvedForPid,
+                opencodeCapabilities: session.opencodeCapabilities,
+                opencodeCapabilitiesAt: session.opencodeCapabilitiesAt,
                 phase: session.phase,
                 promptMeta: session.promptMeta,
                 chatItems: session.chatItems,
@@ -1359,7 +1366,19 @@ actor SessionStore {
         enrichOpencodeRuntimeMetadata(session: &session)
         session.lastActivity = Date()
 
-        interruptStalledTools(in: &session)
+        // A failure or a non-shutdown interruption ends the turn for good: no
+        // reply can ever arrive for a pending question or approval.
+        let isTerminalFailure: Bool
+        switch outcome {
+        case .completed:
+            isTerminalFailure = false
+        case .failed:
+            isTerminalFailure = true
+        case .interrupted(let reason):
+            isTerminalFailure = reason != "shutdown"
+        }
+
+        interruptStalledTools(in: &session, includeWaitingForApproval: isTerminalFailure)
 
         session.toolTracker.inProgress.removeAll()
 
@@ -1369,9 +1388,14 @@ actor SessionStore {
         // waitingForApproval is recovered by the quiet-expiry path; waitingForInput
         // has no timer and recovers only via question.replied /
         // question.rejected / busy / a new prompt.
-        if wasActive {
-            session.phase = .idle
-            session.pendingQuestionContext = nil
+        //
+        // A terminal failure is the exception: the waiting phase must be exited
+        // explicitly, otherwise `.waitingForInput` strands the session forever.
+        if wasActive || (isTerminalFailure && session.phase.isWaiting) {
+            if session.phase.canTransition(to: .idle) {
+                session.phase = .idle
+                session.pendingQuestionContext = nil
+            }
         }
         // `interrupted(reason: "shutdown")` means the opencode daemon /
         // location is going away. Under decision B the session row and its
@@ -1394,7 +1418,7 @@ actor SessionStore {
             session.host = nil
             session.hostResolvedForPid = nil
             session.pid = nil
-            hostResolutionTokens.removeValue(forKey: sessionId)
+            clearHostResolution(sessionId: sessionId)
             cancelPermissionPromptNotification(sessionId: sessionId)
             movedToDisconnected = true
         }
@@ -3159,7 +3183,7 @@ actor SessionStore {
     private func removeSession(sessionId: String, preservingCodexSuppression: Bool = false) {
         sessions.removeValue(forKey: sessionId)
         pendingOpencodeCapabilities.removeValue(forKey: sessionId)
-        hostResolutionTokens.removeValue(forKey: sessionId)
+        clearHostResolution(sessionId: sessionId)
         cancelPendingSync(sessionId: sessionId)
         cancelPermissionPromptNotification(sessionId: sessionId)
         blockOrderings.removeValue(forKey: sessionId)
@@ -3629,7 +3653,7 @@ actor SessionStore {
         session.host = nil
         session.hostResolvedForPid = nil
         session.pid = nil
-        hostResolutionTokens.removeValue(forKey: sessionId)
+        clearHostResolution(sessionId: sessionId)
         cancelPermissionPromptNotification(sessionId: sessionId)
         sessions[sessionId] = session
         writeDebugLogAsync("[opencode-lifecycle] disconnected session=\(sessionId.prefix(12)) reason=\(reason)")
@@ -3677,7 +3701,17 @@ actor SessionStore {
         }
     }
 
+    /// Drop every pending/known host resolution for a session.
+    private func clearHostResolution(sessionId: String) {
+        hostResolutionTokens.removeValue(forKey: sessionId)
+        hostResolutionInFlight.removeValue(forKey: sessionId)
+    }
+
     private func scheduleHostResolution(sessionId: String, pid: Int, provider: SessionProvider) {
+        // Already probing this exact pid: the pending task will publish, and a
+        // duplicate walk would only discard the first result.
+        if hostResolutionInFlight[sessionId] == pid { return }
+        hostResolutionInFlight[sessionId] = pid
         let token = UUID()
         hostResolutionTokens[sessionId] = token
         let detector = hostDetector
@@ -3688,6 +3722,9 @@ actor SessionStore {
     }
 
     private func applyResolvedHost(sessionId: String, pid: Int, token: UUID, host: SessionHost) {
+        if hostResolutionInFlight[sessionId] == pid {
+            hostResolutionInFlight.removeValue(forKey: sessionId)
+        }
         guard hostResolutionTokens[sessionId] == token,
               var session = sessions[sessionId],
               session.pid == pid else { return }
@@ -3766,6 +3803,7 @@ actor SessionStore {
         }
         sessions.removeAll()
         hostResolutionTokens.removeAll()
+        hostResolutionInFlight.removeAll()
         claudeSyncTasks.removeAll()
         claudeReads.removeAll()
         for task in codexSyncTasks.values { task.cancel() }

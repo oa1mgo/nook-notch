@@ -36,7 +36,12 @@ struct LivePromptCapabilityResolver: PromptCapabilityResolving {
         case (.permission, .opencode):
             return session.activePermission?.opencodeRequestId != nil
         case (.question, .opencode):
-            return session.pendingQuestionContext?.requestId != nil
+            guard session.pendingQuestionContext?.requestId != nil else { return false }
+            // A 2.x plugin can declare that `ctx.session.form.reply` is missing
+            // (`formReply == false`). Offering the inline reply then always
+            // fails, so fall through to `.open` instead. A 1.x session sends no
+            // capabilities at all — keep the legacy behaviour for it.
+            return session.opencodeCapabilities?.formReply ?? true
         default:
             return false
         }

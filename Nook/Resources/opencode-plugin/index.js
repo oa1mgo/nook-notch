@@ -44,20 +44,24 @@ function logSendFailure(payload, err) {
 
 /// Send a payload to Nook's Unix socket.
 /// Failures never crash the plugin; they are logged (throttled) via logSendFailure.
+/// Resolves to whether the socket accepted the payload, so callers can retry
+/// state that must not be declared optimistically.
 function send(payload) {
   return new Promise((resolve) => {
+    let connected = false;
     try {
       const socket = new net.Socket();
       socket.connect(SOCKET_PATH, () => {
+        connected = true;
         socket.end(JSON.stringify(payload) + "\n");
       });
       socket.on("error", (err) => {
         logSendFailure(payload, err);
-        resolve();
+        resolve(false);
       });
-      socket.on("close", () => resolve());
+      socket.on("close", () => resolve(connected));
     } catch {
-      resolve();
+      resolve(false);
     }
   });
 }
@@ -432,6 +436,7 @@ function v2Registry() {
       activeSessions: new Set(),     // sessionID with a live execution
       lastBusyAt: new Map(),         // sessionID -> ms of last session.status busy
       capabilitiesSent: new Set(),   // sessionID
+      nookSocketIno: undefined,      // inode of /tmp/nook.sock when last seen
       toolInputs: new Map(),         // `${sessionID}:${toolID}` -> {name, inputText}
       formFields: new Map(),         // formID -> fields[]
       permissionSessions: new Map(), // requestID -> sessionID
@@ -493,18 +498,42 @@ function v2PruneSeen(reg, now) {
   }
 }
 
+/// Forget every capability declaration when Nook itself restarts.
+///
+/// Nook unlinks and rebinds /tmp/nook.sock on launch, so the socket inode
+/// changes across a restart while our process keeps running. Without this the
+/// process-lifetime `capabilitiesSent` flag would leave re-registered sessions
+/// on the 1.x path (input disabled for commandSocketOnly sessions).
+function v2ForgetCapabilitiesIfNookRestarted() {
+  const reg = v2Registry();
+  try {
+    const ino = fs.statSync(SOCKET_PATH).ino;
+    if (reg.nookSocketIno === undefined) {
+      reg.nookSocketIno = ino;
+    } else if (reg.nookSocketIno !== ino) {
+      reg.nookSocketIno = ino;
+      reg.capabilitiesSent.clear();
+    }
+  } catch {
+    // Socket missing: Nook is down. Keep the state and let send() fail, so the
+    // next successful delivery re-announces.
+  }
+}
+
 /// Send synthesized 1.x/compat payloads for a 2.x session.
 ///
 /// The first compatible event of a session is always preceded by
-/// `opencode.capabilities` in the same sequential send chain (§4.1).
+/// `opencode.capabilities` in the same sequential send chain (§4.1). The
+/// declaration is only recorded once the socket accepted it, so a failed
+/// delivery is retried on the next event instead of being lost.
 async function emitV2(ctx, sessionId, cwd, items) {
   if (!sessionId || !Array.isArray(items) || items.length === 0) return;
   const reg = v2Registry();
   if (cwd) reg.sessionDir.set(sessionId, cwd);
+  v2ForgetCapabilitiesIfNookRestarted();
   if (!reg.capabilitiesSent.has(sessionId)) {
-    reg.capabilitiesSent.add(sessionId);
     const formReply = typeof ctx?.session?.form?.reply === "function";
-    await send({
+    const delivered = await send({
       origin: "opencode",
       type: "opencode.capabilities",
       properties: {
@@ -516,6 +545,7 @@ async function emitV2(ctx, sessionId, cwd, items) {
         formReply,
       },
     });
+    if (delivered) reg.capabilitiesSent.add(sessionId);
   }
   for (const item of items) {
     await send({ origin: "opencode", type: item.type, properties: item.properties });
