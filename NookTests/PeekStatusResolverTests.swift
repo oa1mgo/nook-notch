@@ -212,38 +212,53 @@ final class PeekStatusResolverTests: XCTestCase {
 
     // MARK: - next
 
-    func testNextStartsOverWhenCursorIsNilOrStale() {
+    func testNextStartsOverWhenNothingWasShownYet() {
         let sessions = [
             makeSession(id: "first", phase: .processing, lastActivity: fixedDate(200)),
             makeSession(id: "second", phase: .processing, lastActivity: fixedDate(100))
         ]
 
         XCTAssertEqual(
-            PeekStatusResolver.next(in: sessions, cursor: nil)?.session.sessionId,
+            PeekStatusResolver.next(in: sessions, shown: [])?.session.sessionId,
             "first"
         )
         XCTAssertEqual(
-            PeekStatusResolver.next(in: sessions, cursor: "missing")?.session.sessionId,
+            PeekStatusResolver.next(in: sessions, shown: ["stale"])?.session.sessionId,
             "first"
         )
     }
 
-    func testNextAdvancesAndReturnsNilAtTail() {
+    func testNextSkipsSessionsThatAlreadyHadATurn() {
         let sessions = [
             makeSession(id: "first", phase: .processing, lastActivity: fixedDate(200)),
             makeSession(id: "second", phase: .processing, lastActivity: fixedDate(100))
         ]
 
         XCTAssertEqual(
-            PeekStatusResolver.next(in: sessions, cursor: "first")?.session.sessionId,
+            PeekStatusResolver.next(in: sessions, shown: ["first"])?.session.sessionId,
             "second"
         )
-        XCTAssertNil(PeekStatusResolver.next(in: sessions, cursor: "second"))
+        XCTAssertNil(PeekStatusResolver.next(in: sessions, shown: ["first", "second"]))
+    }
+
+    /// Regression: `activeSessions` re-sorts by `lastActivity`, so an unseen
+    /// session can jump ahead of the one on screen. Rotation must still give it
+    /// a turn instead of treating the cursor as the tail and closing.
+    func testNextStillFindsUnseenSessionAfterActivityReordersTheList() {
+        let sessions = [
+            makeSession(id: "b", phase: .processing, lastActivity: fixedDate(300)),
+            makeSession(id: "a", phase: .processing, lastActivity: fixedDate(100))
+        ]
+
+        XCTAssertEqual(
+            PeekStatusResolver.next(in: sessions, shown: ["a"])?.session.sessionId,
+            "b"
+        )
     }
 
     func testNextReturnsNilWhenNothingIsActive() {
-        XCTAssertNil(PeekStatusResolver.next(in: [], cursor: nil))
-        XCTAssertNil(PeekStatusResolver.next(in: [makeSession(id: "idle", phase: .idle)], cursor: "idle"))
+        XCTAssertNil(PeekStatusResolver.next(in: [], shown: []))
+        XCTAssertNil(PeekStatusResolver.next(in: [makeSession(id: "idle", phase: .idle)], shown: []))
     }
 
     // MARK: - Helpers
