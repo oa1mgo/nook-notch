@@ -115,6 +115,31 @@ actor SessionStore {
     /// signal — keep it generous.
     private let opencodeExtendedQuietExpirationSeconds: TimeInterval = 600
 
+    /// opencode 2.x disconnected sessions (decision B) keep their row and
+    /// history, but must not leak forever: reap after 24h with no events.
+    /// A daemon restart within a day should be able to reconnect the same
+    /// sessionID + cwd. Once reaped, opencode chat history is NOT reloaded
+    /// from disk (loadHistoryFromFile is Claude-only) — known tradeoff.
+    private let opencodeDisconnectedExpirationSeconds: TimeInterval = 24 * 60 * 60
+
+    /// Providers whose only end-of-turn signal is a `Stop` hook: no heartbeat
+    /// stream, no transcript/status file we can poll (`MiniMaxHookAdapter`,
+    /// `TraeHookAdapter`, `WorkBuddyHookAdapter`, `AntigravityHookAdapter`,
+    /// `CursorHookAdapter`). When that hook is lost — the turn died inside the
+    /// app (MiniMax 429 `usage_limit` arms an in-app quota auto-resume and only
+    /// emits a SessionStart), the user quit mid-turn, or the socket dropped —
+    /// the session would stay active forever. Bound them with a quiet window.
+    /// See docs/debug/2026-12-15-minimax-missed-terminal-event-stuck-processing.md.
+    private static let quietExpiryHookProviders: Set<SessionProvider> = [
+        .antigravity, .trae, .workbuddy, .minimax, .cursor,
+    ]
+    private let hookOnlyActiveQuietExpirationSeconds: TimeInterval = 180
+    /// A tool in flight is positive evidence of liveness, and these providers
+    /// emit nothing between PreToolUse and PostToolUse — so a long build must
+    /// not be cut off. Kept generous (30 min) purely as a last resort; opencode
+    /// can use 600s here only because its event stream keeps heart-beating.
+    private let hookOnlyRunningToolQuietExpirationSeconds: TimeInterval = 1800
+
     /// BlockOrdering keys for chat items (from unified ChatItemUpdate path).
     /// Item IDs are only unique within a session. Each session owns its
     /// ordering metadata so removal and conversation resets stay isolated.
@@ -146,6 +171,22 @@ actor SessionStore {
     /// Reset when a new turn starts (prompt / status=busy), not by chat items —
     /// a late chat item must not re-arm the notification.
     private var opencodeCompletionNotifiedSessions: Set<String> = []
+
+    /// Capabilities declared by the plugin for sessions that are not
+    /// registered yet.
+    ///
+    /// The plugin sends `opencode.capabilities` before the first compatible
+    /// event of a session, so the declaration routinely arrives before the
+    /// session itself exists. It must not be dropped — the session picks it
+    /// up when it is created. The plugin-injected pid rides along: for 2.x it
+    /// is the shared service process that owns the pid-scoped command socket.
+    private var pendingOpencodeCapabilities: [String: PendingOpencodeCapabilities] = [:]
+
+    private struct PendingOpencodeCapabilities {
+        let capabilities: OpencodeCapabilities
+        let pid: Int?
+        let receivedAt: Date
+    }
 
     /// Permission prompts publish a completion notification (sound/bounce) so the
     /// user notices an actionable prompt. Auto-answered prompts (`opencode run
@@ -191,6 +232,17 @@ actor SessionStore {
         Mixpanel.safeMainInstance()
     }
 
+    /// Resolves terminal-vs-desktop host off the main thread whenever a
+    /// session's pid changes. UI only reads `SessionState.host`.
+    private let hostDetector: DesktopHostDetector
+    /// In-flight resolution tokens; a newer resolution for the same session
+    /// invalidates the older result.
+    private var hostResolutionTokens: [String: UUID] = [:]
+    /// sessionId → pid currently being probed. `publishState()` runs on every
+    /// mutation, so without this a session awaiting its first `ps` result would
+    /// re-spawn the ancestry walk with each publish.
+    private var hostResolutionInFlight: [String: Int] = [:]
+
     // MARK: - Initialization
 
     init(
@@ -199,12 +251,14 @@ actor SessionStore {
         pendingChatItemPolicy: PendingChatItemBuffer.Policy = .init(),
         pendingChatItemClock: @escaping @Sendable () -> TimeInterval = {
             Foundation.ProcessInfo.processInfo.systemUptime
-        }
+        },
+        hostDetector: DesktopHostDetector = .live
     ) {
         self.claudeReader = claudeReader
         self.claudeSyncDebounceNs = claudeSyncDebounceNs
         self.earlyChatItemBuffer = PendingChatItemBuffer(policy: pendingChatItemPolicy)
         self.pendingChatItemClock = pendingChatItemClock
+        self.hostDetector = hostDetector
     }
 
     /// Debug-log description that keeps ids but redacts conversation content.
@@ -290,6 +344,19 @@ actor SessionStore {
         case .opencodeStopped(let sessionId, let cwd):
             processOpencodeStop(sessionId: sessionId, cwd: cwd)
 
+        case .opencodeCapabilitiesReceived(let sessionId, let cwd, let pid, let protocolVersion, let commandSocketOnly, let formReply):
+            processOpencodeCapabilitiesReceived(
+                sessionId: sessionId, cwd: cwd, pid: pid,
+                protocolVersion: protocolVersion,
+                commandSocketOnly: commandSocketOnly, formReply: formReply
+            )
+
+        case .opencodeStoppedWithOutcome(let sessionId, let cwd, let outcome):
+            processOpencodeStop(sessionId: sessionId, cwd: cwd, outcome: outcome)
+
+        case .opencodeSessionRemoved(let sessionId, let cwd, let reason):
+            processOpencodeSessionRemoved(sessionId: sessionId, cwd: cwd, reason: reason)
+
         case .opencodePermissionRequested(let sessionId, let cwd, let permission, let requestId, let toolUseId, let input, let inputSummary, let alwaysPatterns):
             processOpencodePermissionRequested(
                 sessionId: sessionId, cwd: cwd, permission: permission,
@@ -322,17 +389,53 @@ actor SessionStore {
         case .cursorSessionEnded(let sessionId):
             processCursorSessionEnd(sessionId: sessionId)
 
-        case .antigravitySessionStarted(let sessionId, let cwd):
-            processAntigravitySessionStart(sessionId: sessionId, cwd: cwd)
+        case .antigravitySessionStarted(let sessionId, let cwd, let pid):
+            processAntigravitySessionStart(sessionId: sessionId, cwd: cwd, pid: pid)
 
-        case .antigravityProcessingStarted(let sessionId, let cwd):
-            processAntigravityProcessingStarted(sessionId: sessionId, cwd: cwd)
+        case .antigravityProcessingStarted(let sessionId, let cwd, let pid):
+            processAntigravityProcessingStarted(sessionId: sessionId, cwd: cwd, pid: pid)
 
-        case .antigravityWaitingForInput(let sessionId, let cwd):
-            processAntigravityWaitingForInput(sessionId: sessionId, cwd: cwd)
+        case .antigravityWaitingForInput(let sessionId, let cwd, let meta, let pid):
+            processAntigravityWaitingForInput(sessionId: sessionId, cwd: cwd, meta: meta, pid: pid)
 
-        case .antigravityStopped(let sessionId, let cwd, let terminationReason, let error):
-            processAntigravityStop(sessionId: sessionId, cwd: cwd, terminationReason: terminationReason, error: error)
+        case .antigravityStopped(let sessionId, let cwd, let terminationReason, let error, let pid):
+            processAntigravityStop(sessionId: sessionId, cwd: cwd, terminationReason: terminationReason, error: error, pid: pid)
+
+        case .traeSessionStarted(let sessionId, let cwd):
+            processTraeSessionStart(sessionId: sessionId, cwd: cwd)
+
+        case .traeProcessingStarted(let sessionId, let cwd):
+            processTraeProcessingStarted(sessionId: sessionId, cwd: cwd)
+
+        case .traeWaitingForInput(let sessionId, let cwd, let meta):
+            processTraeWaitingForInput(sessionId: sessionId, cwd: cwd, meta: meta)
+
+        case .traeStopped(let sessionId, let cwd, let status):
+            processTraeStop(sessionId: sessionId, cwd: cwd, status: status)
+
+        case .workbuddySessionStarted(let sessionId, let cwd):
+            processWorkBuddySessionStart(sessionId: sessionId, cwd: cwd)
+
+        case .workbuddyProcessingStarted(let sessionId, let cwd):
+            processWorkBuddyProcessingStarted(sessionId: sessionId, cwd: cwd)
+
+        case .workbuddyWaitingForInput(let sessionId, let cwd, let meta):
+            processWorkBuddyWaitingForInput(sessionId: sessionId, cwd: cwd, meta: meta)
+
+        case .workbuddyStopped(let sessionId, let cwd, let status):
+            processWorkBuddyStop(sessionId: sessionId, cwd: cwd, status: status)
+
+        case .minimaxSessionStarted(let sessionId, let cwd):
+            processMiniMaxSessionStart(sessionId: sessionId, cwd: cwd)
+
+        case .minimaxProcessingStarted(let sessionId, let cwd):
+            processMiniMaxProcessingStarted(sessionId: sessionId, cwd: cwd)
+
+        case .minimaxWaitingForInput(let sessionId, let cwd, let meta):
+            processMiniMaxWaitingForInput(sessionId: sessionId, cwd: cwd, meta: meta)
+
+        case .minimaxStopped(let sessionId, let cwd, let status):
+            processMiniMaxStop(sessionId: sessionId, cwd: cwd, status: status)
 
         case .chatItemUpdate(let update):
             applyChatItemUpdateIfRegistered(update)
@@ -358,6 +461,11 @@ actor SessionStore {
 
         case .permissionSocketFailed(let sessionId, let toolUseId):
             await processSocketFailure(sessionId: sessionId, toolUseId: toolUseId)
+
+        case .answerRouteChanged:
+            // Connection-layer fact only: re-publish so the UI re-evaluates
+            // `canReplyPermission` instead of keeping a stale affordance.
+            publishState()
 
         case .interruptDetected(let sessionId):
             await processInterrupt(sessionId: sessionId)
@@ -500,7 +608,11 @@ actor SessionStore {
 
         let newPhase = event.determinePhase()
 
-        if session.phase.canTransition(to: newPhase) {
+        if newPhase.isWaiting {
+            if !session.enterWaiting(newPhase, meta: event.promptMeta) {
+                Self.logger.debug("Invalid transition: \(String(describing: session.phase), privacy: .public) -> \(String(describing: newPhase), privacy: .public), ignoring")
+            }
+        } else if session.phase.canTransition(to: newPhase) {
             session.phase = newPhase
         } else {
             Self.logger.debug("Invalid transition: \(String(describing: session.phase), privacy: .public) -> \(String(describing: newPhase), privacy: .public), ignoring")
@@ -640,12 +752,15 @@ actor SessionStore {
                 provider: session.provider,
                 cwd: cwd,
                 pid: session.pid, tty: session.tty, isInTmux: session.isInTmux,
+                host: session.host, hostResolvedForPid: session.hostResolvedForPid,
                 phase: session.phase,
+                promptMeta: session.promptMeta,
                 chatItems: session.chatItems,
                 toolTracker: session.toolTracker,
                 subagentState: session.subagentState,
                 conversationInfo: session.conversationInfo,
                 needsClearReconciliation: session.needsClearReconciliation,
+                pendingQuestionContext: session.pendingQuestionContext,
                 completionNotificationAt: session.completionNotificationAt,
                 lastActivity: session.lastActivity,
                 createdAt: session.createdAt
@@ -872,9 +987,10 @@ actor SessionStore {
             receivedAt: now
         )
         let targetPhase = SessionPhase.waitingForTerminalApproval(context)
-        if session.phase.canTransition(to: targetPhase) {
-            session.phase = targetPhase
-        }
+        _ = session.enterWaiting(
+            targetPhase,
+            meta: PromptMeta(kind: .permission, toolName: displayToolName)
+        )
 
         if let resolvedToolUseId {
             updateToolStatus(in: &session, toolId: resolvedToolUseId, status: .waitingForApproval)
@@ -998,7 +1114,7 @@ actor SessionStore {
     // MARK: - OpenCode Session Processing
 
     private func createOpencodeSession(sessionId: String, cwd: String) -> SessionState {
-        let session = SessionState(
+        var session = SessionState(
             sessionId: sessionId,
             provider: .opencode,
             cwd: cwd,
@@ -1006,6 +1122,17 @@ actor SessionStore {
             serverPort: nil,
             phase: .idle
         )
+        // Pick up a capability that arrived before the session existed.
+        if let pending = pendingOpencodeCapabilities.removeValue(forKey: sessionId) {
+            session.opencodeCapabilities = pending.capabilities
+            session.opencodeCapabilitiesAt = Date()
+            if pending.capabilities.commandSocketOnly {
+                session.serverPort = nil
+            }
+            if let pid = pending.pid {
+                session.pid = pid
+            }
+        }
         return registerNewSession(session)
     }
 
@@ -1036,12 +1163,18 @@ actor SessionStore {
                 provider: session.provider,
                 cwd: cwd,
                 pid: session.pid, tty: session.tty, isInTmux: session.isInTmux,
+                serverPort: session.serverPort,
+                host: session.host, hostResolvedForPid: session.hostResolvedForPid,
+                opencodeCapabilities: session.opencodeCapabilities,
+                opencodeCapabilitiesAt: session.opencodeCapabilitiesAt,
                 phase: session.phase,
+                promptMeta: session.promptMeta,
                 chatItems: session.chatItems,
                 toolTracker: session.toolTracker,
                 subagentState: session.subagentState,
                 conversationInfo: session.conversationInfo,
                 needsClearReconciliation: session.needsClearReconciliation,
+                pendingQuestionContext: session.pendingQuestionContext,
                 completionNotificationAt: session.completionNotificationAt,
                 lastActivity: session.lastActivity,
                 createdAt: session.createdAt
@@ -1071,7 +1204,8 @@ actor SessionStore {
 
         // Probe OpenCode server port if not yet known (plugin's serverPort
         // event may have been lost due to race with socket connection).
-        if session.serverPort == nil && opencodeServerPortFallback == nil && opencodeServerPorts.isEmpty {
+        if session.serverPort == nil && opencodeServerPortFallback == nil && opencodeServerPorts.isEmpty
+            && session.opencodeCapabilities?.commandSocketOnly != true {
             scheduleOpencodeServerPortProbe()
         }
 
@@ -1125,7 +1259,8 @@ actor SessionStore {
         var session = sessions[sessionId] ?? createOpencodeSession(sessionId: sessionId, cwd: cwd)
 
         // Retry probe if server port still unknown (plugin event may arrive late).
-        if session.serverPort == nil && opencodeServerPortFallback == nil && opencodeServerPorts.isEmpty {
+        if session.serverPort == nil && opencodeServerPortFallback == nil && opencodeServerPorts.isEmpty
+            && session.opencodeCapabilities?.commandSocketOnly != true {
             scheduleOpencodeServerPortProbe()
         }
         enrichOpencodeRuntimeMetadata(session: &session)
@@ -1201,8 +1336,7 @@ actor SessionStore {
             provider: .opencode
         )
         DebugLog.shared.write("[opencode-phase] waitingForUserInput session=\(sessionId.prefix(8)) currentPhase=\(session.phase) requestID=\(mergedRequestId ?? "<nil>") questions=\(mergedQuestions.count)")
-        if session.phase.canTransition(to: .waitingForInput) {
-            session.phase = .waitingForInput
+        if session.enterWaiting(.waitingForInput, meta: PromptMeta(kind: .question)) {
             DebugLog.shared.write("[opencode-phase] waitingForUserInput → phase set to .waitingForInput")
         } else {
             DebugLog.shared.write("[opencode-phase] waitingForUserInput → transition rejected from \(session.phase)")
@@ -1212,6 +1346,15 @@ actor SessionStore {
     }
 
     private func processOpencodeStop(sessionId: String, cwd: String) {
+        processOpencodeStop(sessionId: sessionId, cwd: cwd, outcome: .completed)
+    }
+
+    /// Handle a turn-ending stop with an explicit outcome.
+    ///
+    /// A 2.x failure or interruption is a terminal outcome but NOT a
+    /// completion: the user must never get a "done" notification for a run
+    /// that failed. `.completed` keeps the 1.x behaviour exactly.
+    private func processOpencodeStop(sessionId: String, cwd: String, outcome: OpencodeTurnOutcome) {
         guard shouldProcessProviderSession(sessionId: sessionId, provider: .opencode, eventName: "stop") else { return }
         if sessions[sessionId] == nil, !registeredSessionIds.contains(sessionId) {
             writeDebugLogAsync("[opencode-lifecycle] ignored pre-registration stop session=\(sessionId.prefix(12)) cwd=\(cwd)")
@@ -1223,7 +1366,19 @@ actor SessionStore {
         enrichOpencodeRuntimeMetadata(session: &session)
         session.lastActivity = Date()
 
-        interruptStalledTools(in: &session)
+        // A failure or a non-shutdown interruption ends the turn for good: no
+        // reply can ever arrive for a pending question or approval.
+        let isTerminalFailure: Bool
+        switch outcome {
+        case .completed:
+            isTerminalFailure = false
+        case .failed:
+            isTerminalFailure = true
+        case .interrupted(let reason):
+            isTerminalFailure = reason != "shutdown"
+        }
+
+        interruptStalledTools(in: &session, includeWaitingForApproval: isTerminalFailure)
 
         session.toolTracker.inProgress.removeAll()
 
@@ -1233,9 +1388,39 @@ actor SessionStore {
         // waitingForApproval is recovered by the quiet-expiry path; waitingForInput
         // has no timer and recovers only via question.replied /
         // question.rejected / busy / a new prompt.
-        if wasActive {
-            session.phase = .idle
+        //
+        // A terminal failure is the exception: the waiting phase must be exited
+        // explicitly, otherwise `.waitingForInput` strands the session forever.
+        if wasActive || (isTerminalFailure && session.phase.isWaiting) {
+            if session.phase.canTransition(to: .idle) {
+                session.phase = .idle
+                session.pendingQuestionContext = nil
+            }
+        }
+        // `interrupted(reason: "shutdown")` means the opencode daemon /
+        // location is going away. Under decision B the session row and its
+        // history survive: move it into the disconnected phase (reversible
+        // when the same sessionID + cwd reappears; bounded by the TTL in
+        // recheckAllSessions). Active and idle sessions land here alike.
+        var movedToDisconnected = false
+        if case .interrupted(let reason) = outcome, reason == "shutdown",
+           session.phase != .disconnected,
+           session.phase.canTransition(to: .disconnected) {
+            interruptStalledTools(in: &session, includeWaitingForApproval: true)
+            session.toolTracker.inProgress.removeAll()
+            session.phase = .disconnected
             session.pendingQuestionContext = nil
+            session.completionNotificationAt = nil
+            session.lastActivity = Date()
+            // Host binding must not outlive the dead daemon pid: refreshHostsIfNeeded
+            // short-circuits on `hostResolvedForPid == pid`, and the old pid
+            // never changes, so the badge would hang on a dead process forever.
+            session.host = nil
+            session.hostResolvedForPid = nil
+            session.pid = nil
+            clearHostResolution(sessionId: sessionId)
+            cancelPermissionPromptNotification(sessionId: sessionId)
+            movedToDisconnected = true
         }
         // Keep any pending delayed permission prompt notification while the
         // session remains waiting for approval; firePermissionPromptNotification
@@ -1250,10 +1435,86 @@ actor SessionStore {
         // No completion sound/bounce for non-active sessions: Nook can be launched
         // mid-turn, and a late `.stop` must not announce a completion the user
         // never saw start.
-        if wasActive && !hadRunningTools && !opencodeCompletionNotifiedSessions.contains(sessionId) {
-            opencodeCompletionNotifiedSessions.insert(sessionId)
-            publishCompletionNotification(for: session)
+        //
+        // A failed or interrupted turn never notifies at all — the run did not
+        // complete, so announcing it would be wrong.
+        switch outcome {
+        case .completed:
+            if wasActive && !hadRunningTools && !opencodeCompletionNotifiedSessions.contains(sessionId) {
+                opencodeCompletionNotifiedSessions.insert(sessionId)
+                publishCompletionNotification(for: session)
+            }
+        case .failed(let error):
+            writeDebugLogAsync("[opencode-lifecycle] execution failed session=\(sessionId.prefix(12)) type=\(error.type) message=\(error.message)")
+        case .interrupted(let reason):
+            writeDebugLogAsync("[opencode-lifecycle] execution interrupted session=\(sessionId.prefix(12)) reason=\(reason) disconnected=\(movedToDisconnected)")
         }
+    }
+
+    /// Record what the opencode instance can do.
+    ///
+    /// The plugin sends capabilities before the first compatible event of a
+    /// session, so the declaration can arrive before the session is
+    /// registered — stash it by session id either way, and never drop it.
+    private func processOpencodeCapabilitiesReceived(
+        sessionId: String,
+        cwd: String,
+        pid: Int?,
+        protocolVersion: Int,
+        commandSocketOnly: Bool,
+        formReply: Bool
+    ) {
+        guard shouldProcessProviderSession(sessionId: sessionId, provider: .opencode, eventName: "capabilities") else { return }
+        let capabilities = OpencodeCapabilities(
+            protocolVersion: protocolVersion,
+            commandSocketOnly: commandSocketOnly,
+            formReply: formReply
+        )
+
+        if var session = sessions[sessionId] {
+            session.opencodeCapabilities = capabilities
+            session.opencodeCapabilitiesAt = Date()
+            // The plugin injects its own process pid into compat events. For
+            // 2.x that is the shared service process owning the pid-scoped
+            // command socket (and the host-resolution target); record it so
+            // the command path is not left to a process-tree guess.
+            if let pid {
+                session.pid = pid
+            }
+            // A command-socket-only instance has no HTTP server: drop any port
+            // we may have bound (e.g. from a legacy probe) and refuse later
+            // fallback writes.
+            if commandSocketOnly {
+                session.serverPort = nil
+            }
+            sessions[sessionId] = session
+            if commandSocketOnly {
+                cancelOpencodeServerPortProbeIfUnneeded()
+            }
+            publishState()
+            return
+        }
+
+        // Not registered yet — stash it so the session picks it up when it
+        // materialises. 1.x code paths are unaffected: `nil` means "no
+        // declaration", which is what every 1.x session has.
+        pendingOpencodeCapabilities[sessionId] = PendingOpencodeCapabilities(
+            capabilities: capabilities, pid: pid, receivedAt: Date()
+        )
+        writeDebugLogAsync("[opencode-capabilities] stashed session=\(sessionId.prefix(12)) protocol=\(protocolVersion) commandSocketOnly=\(commandSocketOnly) formReply=\(formReply)")
+    }
+
+    /// A session was genuinely deleted by opencode.
+    ///
+    /// Under decision B this is the ONLY removal source — `location.shutdown`
+    /// marks the session disconnected instead of removing it, because the
+    /// shared daemon's lifetime is not the user's intent.
+    private func processOpencodeSessionRemoved(sessionId: String, cwd: String, reason: String) {
+        guard shouldProcessProviderSession(sessionId: sessionId, provider: .opencode, eventName: "sessionRemoved") else { return }
+        writeDebugLogAsync("[opencode-lifecycle] session removed session=\(sessionId.prefix(12)) reason=\(reason)")
+        pendingOpencodeCapabilities.removeValue(forKey: sessionId)
+        removeSession(sessionId: sessionId)
+        publishState()
     }
 
     private func processOpencodePromptSubmitted(sessionId: String, cwd: String, prompt: String) {
@@ -1304,6 +1565,26 @@ actor SessionStore {
         }
     }
 
+    /// Whether any opencode session still needs an HTTP server port. 2.x
+    /// command-socket-only sessions must never be bound to a 4096–4098
+    /// fallback, even when a 1.x server happens to be listening there.
+    private var hasOpencodeSessionNeedingServerPort: Bool {
+        sessions.values.contains { session in
+            session.provider == .opencode
+                && session.serverPort == nil
+                && session.opencodeCapabilities?.commandSocketOnly != true
+        }
+    }
+
+    /// Capability says every opencode session is command-socket-only: a
+    /// pending fallback-port probe for them is pointless, cancel it.
+    private func cancelOpencodeServerPortProbeIfUnneeded() {
+        guard !hasOpencodeSessionNeedingServerPort else { return }
+        opencodePortProbeTask?.cancel()
+        opencodePortProbeTask = nil
+        opencodePortProbeToken = nil
+    }
+
     private func probeOpencodeServerPort(token: UUID) async {
         defer {
             if opencodePortProbeToken == token {
@@ -1311,7 +1592,8 @@ actor SessionStore {
                 opencodePortProbeToken = nil
             }
         }
-        guard opencodeServerPortFallback == nil && opencodeServerPorts.isEmpty else { return }
+        guard opencodeServerPortFallback == nil && opencodeServerPorts.isEmpty,
+              hasOpencodeSessionNeedingServerPort else { return }
         let ports = [4096, 4097, 4098]
         for port in ports {
             guard !Task.isCancelled, opencodePortProbeToken == token else { return }
@@ -1321,7 +1603,8 @@ actor SessionStore {
             if let (_, response) = try? await URLSession.shared.data(for: request),
                let http = response as? HTTPURLResponse, http.statusCode == 200 {
                 guard !Task.isCancelled, opencodePortProbeToken == token,
-                      opencodeServerPortFallback == nil, opencodeServerPorts.isEmpty else { return }
+                      opencodeServerPortFallback == nil, opencodeServerPorts.isEmpty,
+                      hasOpencodeSessionNeedingServerPort else { return }
                 writeDebugLogAsync("[opencode-server] probe OK port=\(port)")
                 applyOpencodeFallbackPort(port)
                 return
@@ -1331,10 +1614,14 @@ actor SessionStore {
     }
 
     /// Legacy plugin / probe path: write global fallback and backfill all
-    /// opencode sessions that don't have a port yet.
+    /// opencode sessions that don't have a port yet. Command-socket-only
+    /// (2.x) sessions are never bound to a fallback port.
     private func applyOpencodeFallbackPort(_ port: Int) {
         opencodeServerPortFallback = port
-        for (id, var session) in sessions where session.provider == .opencode && session.serverPort == nil {
+        for (id, var session) in sessions
+        where session.provider == .opencode
+            && session.serverPort == nil
+            && session.opencodeCapabilities?.commandSocketOnly != true {
             session.serverPort = port
             sessions[id] = session
         }
@@ -1361,6 +1648,9 @@ actor SessionStore {
         // so each session's serverPort tracks its own pid authoritatively.
         opencodeServerPorts[pid] = port
         for (id, var session) in sessions where session.provider == .opencode {
+            // 2.x command-socket-only sessions have no HTTP server — never
+            // backfill a port into them.
+            guard session.opencodeCapabilities?.commandSocketOnly != true else { continue }
             if session.pid == pid {
                 session.serverPort = port
             } else if let sessionPid = session.pid, let known = opencodeServerPorts[sessionPid] {
@@ -1405,9 +1695,10 @@ actor SessionStore {
         // .waitingForApproval (not .waitingForTerminalApproval) so the UI
         // renders the Allow/Deny/Always buttons that can reply to it.
         let targetPhase = SessionPhase.waitingForApproval(context)
-        if session.phase.canTransition(to: targetPhase) {
-            session.phase = targetPhase
-        }
+        _ = session.enterWaiting(
+            targetPhase,
+            meta: PromptMeta(kind: .permission, toolName: permission)
+        )
 
         if let toolUseId, !toolUseId.isEmpty {
             updateToolStatus(in: &session, toolId: toolUseId, status: .waitingForApproval)
@@ -1532,27 +1823,28 @@ actor SessionStore {
 
     // MARK: - Antigravity Lifecycle Processing
 
-    private func processAntigravitySessionStart(sessionId: String, cwd: String) {
-        applyAntigravityLifecycle(sessionId: sessionId, event: .sessionStart(cwd: cwd))
+    private func processAntigravitySessionStart(sessionId: String, cwd: String, pid: Int?) {
+        applyAntigravityLifecycle(sessionId: sessionId, event: .sessionStart(cwd: cwd, pid: pid))
     }
 
-    private func processAntigravityProcessingStarted(sessionId: String, cwd: String) {
-        applyAntigravityLifecycle(sessionId: sessionId, event: .processingStarted(cwd: cwd))
+    private func processAntigravityProcessingStarted(sessionId: String, cwd: String, pid: Int?) {
+        applyAntigravityLifecycle(sessionId: sessionId, event: .processingStarted(cwd: cwd, pid: pid))
     }
 
-    private func processAntigravityWaitingForInput(sessionId: String, cwd: String) {
-        applyAntigravityLifecycle(sessionId: sessionId, event: .waitingForInput(cwd: cwd))
+    private func processAntigravityWaitingForInput(sessionId: String, cwd: String, meta: PromptMeta, pid: Int?) {
+        applyAntigravityLifecycle(sessionId: sessionId, event: .waitingForInput(cwd: cwd, meta: meta, pid: pid))
     }
 
     private func processAntigravityStop(
         sessionId: String,
         cwd: String,
         terminationReason: String?,
-        error: String?
+        error: String?,
+        pid: Int?
     ) {
         applyAntigravityLifecycle(
             sessionId: sessionId,
-            event: .stop(cwd: cwd, terminationReason: terminationReason, error: error)
+            event: .stop(cwd: cwd, terminationReason: terminationReason, error: error, pid: pid)
         )
     }
 
@@ -1569,9 +1861,14 @@ actor SessionStore {
         let wasMissing = sessions[sessionId] == nil
         if wasMissing {
             switch event {
-            case .sessionStart(let cwd), .processingStarted(let cwd),
-                 .waitingForInput(let cwd), .stop(let cwd, _, _):
-                _ = registerNewSession(SessionState(sessionId: sessionId, provider: .antigravity, cwd: cwd))
+            case .sessionStart(let cwd, let pid), .processingStarted(let cwd, let pid),
+                 .waitingForInput(let cwd, _, let pid), .stop(let cwd, _, _, let pid):
+                _ = registerNewSession(SessionState(
+                    sessionId: sessionId,
+                    provider: .antigravity,
+                    cwd: cwd,
+                    pid: pid
+                ))
             }
         }
 
@@ -1591,6 +1888,174 @@ actor SessionStore {
 
         if wasMissing && result.session != nil {
             mixpanel?.track(event: "Session Started", properties: ["provider": "antigravity"])
+        }
+    }
+
+    // MARK: - Trae Lifecycle Processing
+
+    private func processTraeSessionStart(sessionId: String, cwd: String) {
+        applyTraeLifecycle(sessionId: sessionId, event: .sessionStart(cwd: cwd))
+    }
+
+    private func processTraeProcessingStarted(sessionId: String, cwd: String) {
+        applyTraeLifecycle(sessionId: sessionId, event: .processingStarted(cwd: cwd))
+    }
+
+    private func processTraeWaitingForInput(sessionId: String, cwd: String, meta: PromptMeta) {
+        applyTraeLifecycle(sessionId: sessionId, event: .waitingForInput(cwd: cwd, meta: meta))
+    }
+
+    private func processTraeStop(sessionId: String, cwd: String, status: String?) {
+        applyTraeLifecycle(sessionId: sessionId, event: .stop(cwd: cwd, status: status))
+    }
+
+    private func applyTraeLifecycle(
+        sessionId: String,
+        event: TraeSessionStateReducer.Event
+    ) {
+        if let existingSession = sessions[sessionId],
+           existingSession.provider != .trae {
+            writeDebugLogAsync("[trae-lifecycle] ignored provider-mismatch session=\(sessionId) existingProvider=\(existingSession.provider.rawValue)")
+            return
+        }
+
+        let wasMissing = sessions[sessionId] == nil
+        if wasMissing {
+            switch event {
+            case .sessionStart(let cwd), .processingStarted(let cwd),
+                 .waitingForInput(let cwd, _), .stop(let cwd, _):
+                _ = registerNewSession(SessionState(sessionId: sessionId, provider: .trae, cwd: cwd))
+            }
+        }
+
+        let result = TraeSessionStateReducer.reduce(
+            existingSession: sessions[sessionId],
+            sessionId: sessionId,
+            event: event
+        )
+
+        if let session = result.session {
+            sessions[sessionId] = session
+        }
+
+        if let debugMessage = result.debugMessage {
+            writeDebugLogAsync(debugMessage)
+        }
+
+        if wasMissing && result.session != nil {
+            mixpanel?.track(event: "Session Started", properties: ["provider": "trae"])
+        }
+    }
+
+    // MARK: - WorkBuddy Lifecycle Processing
+
+    private func processWorkBuddySessionStart(sessionId: String, cwd: String) {
+        applyWorkBuddyLifecycle(sessionId: sessionId, event: .sessionStart(cwd: cwd))
+    }
+
+    private func processWorkBuddyProcessingStarted(sessionId: String, cwd: String) {
+        applyWorkBuddyLifecycle(sessionId: sessionId, event: .processingStarted(cwd: cwd))
+    }
+
+    private func processWorkBuddyWaitingForInput(sessionId: String, cwd: String, meta: PromptMeta) {
+        applyWorkBuddyLifecycle(sessionId: sessionId, event: .waitingForInput(cwd: cwd, meta: meta))
+    }
+
+    private func processWorkBuddyStop(sessionId: String, cwd: String, status: String?) {
+        applyWorkBuddyLifecycle(sessionId: sessionId, event: .stop(cwd: cwd, status: status))
+    }
+
+    private func applyWorkBuddyLifecycle(
+        sessionId: String,
+        event: WorkBuddySessionStateReducer.Event
+    ) {
+        if let existingSession = sessions[sessionId],
+           existingSession.provider != .workbuddy {
+            writeDebugLogAsync("[workbuddy-lifecycle] ignored provider-mismatch session=\(sessionId) existingProvider=\(existingSession.provider.rawValue)")
+            return
+        }
+
+        let wasMissing = sessions[sessionId] == nil
+        if wasMissing {
+            switch event {
+            case .sessionStart(let cwd), .processingStarted(let cwd),
+                 .waitingForInput(let cwd, _), .stop(let cwd, _):
+                _ = registerNewSession(SessionState(sessionId: sessionId, provider: .workbuddy, cwd: cwd))
+            }
+        }
+
+        let result = WorkBuddySessionStateReducer.reduce(
+            existingSession: sessions[sessionId],
+            sessionId: sessionId,
+            event: event
+        )
+
+        if let session = result.session {
+            sessions[sessionId] = session
+        }
+
+        if let debugMessage = result.debugMessage {
+            writeDebugLogAsync(debugMessage)
+        }
+
+        if wasMissing && result.session != nil {
+            mixpanel?.track(event: "Session Started", properties: ["provider": "workbuddy"])
+        }
+    }
+
+    // MARK: - MiniMax Lifecycle Processing
+
+    private func processMiniMaxSessionStart(sessionId: String, cwd: String) {
+        applyMiniMaxLifecycle(sessionId: sessionId, event: .sessionStart(cwd: cwd))
+    }
+
+    private func processMiniMaxProcessingStarted(sessionId: String, cwd: String) {
+        applyMiniMaxLifecycle(sessionId: sessionId, event: .processingStarted(cwd: cwd))
+    }
+
+    private func processMiniMaxWaitingForInput(sessionId: String, cwd: String, meta: PromptMeta) {
+        applyMiniMaxLifecycle(sessionId: sessionId, event: .waitingForInput(cwd: cwd, meta: meta))
+    }
+
+    private func processMiniMaxStop(sessionId: String, cwd: String, status: String?) {
+        applyMiniMaxLifecycle(sessionId: sessionId, event: .stop(cwd: cwd, status: status))
+    }
+
+    private func applyMiniMaxLifecycle(
+        sessionId: String,
+        event: MiniMaxSessionStateReducer.Event
+    ) {
+        if let existingSession = sessions[sessionId],
+           existingSession.provider != .minimax {
+            writeDebugLogAsync("[minimax-lifecycle] ignored provider-mismatch session=\(sessionId) existingProvider=\(existingSession.provider.rawValue)")
+            return
+        }
+
+        let wasMissing = sessions[sessionId] == nil
+        if wasMissing {
+            switch event {
+            case .sessionStart(let cwd), .processingStarted(let cwd),
+                 .waitingForInput(let cwd, _), .stop(let cwd, _):
+                _ = registerNewSession(SessionState(sessionId: sessionId, provider: .minimax, cwd: cwd))
+            }
+        }
+
+        let result = MiniMaxSessionStateReducer.reduce(
+            existingSession: sessions[sessionId],
+            sessionId: sessionId,
+            event: event
+        )
+
+        if let session = result.session {
+            sessions[sessionId] = session
+        }
+
+        if let debugMessage = result.debugMessage {
+            writeDebugLogAsync(debugMessage)
+        }
+
+        if wasMissing && result.session != nil {
+            mixpanel?.track(event: "Session Started", properties: ["provider": "minimax"])
         }
     }
 
@@ -1747,7 +2212,7 @@ actor SessionStore {
                             toolInput: nil,
                             receivedAt: nextPending.timestamp
                         ))
-                        session.phase = newPhase
+                        _ = session.enterWaiting(newPhase, meta: PromptMeta(kind: .permission, toolName: nextPending.name))
                     } else if session.phase.canTransition(to: .processing) {
                         session.phase = .processing
                     }
@@ -1811,6 +2276,14 @@ actor SessionStore {
         #if DEBUG
         guard !runtimeMetadataDisabledForTesting else { return }
         #endif
+        // opencode 2.x: the plugin injects the shared service pid into every
+        // compat event; that pid owns the pid-scoped command socket. Never let
+        // a process-tree guess by cwd replace it. Disconnected sessions have
+        // had their pid cleared on purpose — keep them detached until the
+        // daemon announces itself again.
+        if session.opencodeCapabilities?.commandSocketOnly == true || session.phase == .disconnected {
+            return
+        }
         let tree = ProcessTreeBuilder.shared.buildTree()
         guard let process = bestMatchingOpencodeProcess(for: session.cwd, tree: tree) else {
             return
@@ -1978,7 +2451,39 @@ actor SessionStore {
             return exactMatch
         }
 
+        // Desktop-hosted Codex (e.g. ChatGPT.app launches
+        // `CodexCLI.app/Contents/MacOS/codex`) runs with cwd "/", so the
+        // workspace comparison above can never match. Fall back to a codex
+        // process living inside a desktop agent bundle. CLI sessions are
+        // excluded because their ancestors are terminals/IDEs.
+        if let desktopMatch = candidates
+            .filter({ isInsideDesktopAgentBundle(pid: $0.pid, tree: tree) })
+            .max(by: { $0.pid < $1.pid }) {
+            return desktopMatch
+        }
+
         return nil
+    }
+
+    /// Whether any ancestor process lives inside a Codex/ChatGPT `.app` bundle.
+    private func isInsideDesktopAgentBundle(pid: Int, tree: [Int: ProcessInfo]) -> Bool {
+        var current = pid
+        var depth = 0
+
+        while current > 1, depth < 20 {
+            guard let info = tree[current] else { return false }
+            let command = info.command.lowercased()
+            if command.hasPrefix("/"), let range = command.range(of: ".app/") {
+                let bundle = String(command[..<range.lowerBound])
+                if bundle.contains("chatgpt") || bundle.contains("codex") {
+                    return true
+                }
+            }
+            current = info.ppid
+            depth += 1
+        }
+
+        return false
     }
 
     private func processToolTracking(event: HookEvent, session: inout SessionState) {
@@ -2304,8 +2809,7 @@ actor SessionStore {
                 toolInput: nil,  // We don't have the input stored in chatItems
                 receivedAt: nextPending.timestamp
             ))
-            if session.phase.canTransition(to: newPhase) {
-                session.phase = newPhase
+            if session.enterWaiting(newPhase, meta: PromptMeta(kind: .permission, toolName: nextPending.name)) {
                 Self.logger.debug("Switched to next pending tool: \(nextPending.id.prefix(12), privacy: .public)")
             } else {
                 Self.logger.warning("permissionApproved: cannot transition to next pending tool phase current=\(String(describing: session.phase), privacy: .public) target=\(String(describing: newPhase), privacy: .public)")
@@ -2378,7 +2882,7 @@ actor SessionStore {
                     toolInput: nil,
                     receivedAt: nextPending.timestamp
                 ))
-                session.phase = newPhase
+                _ = session.enterWaiting(newPhase, meta: PromptMeta(kind: .permission, toolName: nextPending.name))
                 Self.logger.debug("Switched to next pending tool after completion: \(nextPending.id.prefix(12), privacy: .public)")
             } else {
                 if session.phase.canTransition(to: .processing) {
@@ -2423,8 +2927,7 @@ actor SessionStore {
                 toolInput: nil,
                 receivedAt: nextPending.timestamp
             ))
-            if session.phase.canTransition(to: newPhase) {
-                session.phase = newPhase
+            if session.enterWaiting(newPhase, meta: PromptMeta(kind: .permission, toolName: nextPending.name)) {
                 Self.logger.debug("Switched to next pending tool after denial: \(nextPending.id.prefix(12), privacy: .public)")
             }
         } else {
@@ -2459,8 +2962,7 @@ actor SessionStore {
                 toolInput: nil,
                 receivedAt: nextPending.timestamp
             ))
-            if session.phase.canTransition(to: newPhase) {
-                session.phase = newPhase
+            if session.enterWaiting(newPhase, meta: PromptMeta(kind: .permission, toolName: nextPending.name)) {
                 Self.logger.debug("Switched to next pending tool after socket failure: \(nextPending.id.prefix(12), privacy: .public)")
             }
         } else {
@@ -2680,6 +3182,8 @@ actor SessionStore {
     /// Hidden Codex startup sessions retain suppression until explicitly ended.
     private func removeSession(sessionId: String, preservingCodexSuppression: Bool = false) {
         sessions.removeValue(forKey: sessionId)
+        pendingOpencodeCapabilities.removeValue(forKey: sessionId)
+        clearHostResolution(sessionId: sessionId)
         cancelPendingSync(sessionId: sessionId)
         cancelPermissionPromptNotification(sessionId: sessionId)
         blockOrderings.removeValue(forKey: sessionId)
@@ -2908,10 +3412,28 @@ actor SessionStore {
             }
         }
 
+        // Capabilities stashed for a session that never materialised expire
+        // after a short window — the plugin sends them right before the
+        // session's first event, so minutes-late pickups do not happen.
+        let capabilityStashCutoff = now.addingTimeInterval(-300)
+        pendingOpencodeCapabilities = pendingOpencodeCapabilities.filter { $0.value.receivedAt > capabilityStashCutoff }
+
         for (sessionId, session) in Array(sessions) {
             if session.phase == .ended {
                 removeSession(sessionId: sessionId)
                 stateChanged = true
+                continue
+            }
+
+            if session.phase == .disconnected {
+                // Decision B: a disconnected 2.x session keeps its row and
+                // history, but only for the TTL window. Nothing else in this
+                // loop applies to it (pid is cleared, phase is not active).
+                if now.timeIntervalSince(session.lastActivity) > opencodeDisconnectedExpirationSeconds {
+                    writeDebugLogAsync("[opencode-lifecycle] disconnectedTTLExpired session=\(sessionId.prefix(12))")
+                    removeSession(sessionId: sessionId)
+                    stateChanged = true
+                }
                 continue
             }
 
@@ -2961,14 +3483,24 @@ actor SessionStore {
                 }
             }
 
-            if let pid = session.pid,
-               shouldRemoveWhenProcessExits(session) {
-                let isRunning = isProcessRunning(pid: pid)
-                if !isRunning {
-                    Self.logger.info("Process \(pid) no longer running, ending session \(sessionId.prefix(8))")
-                    removeSession(sessionId: sessionId)
-                    stateChanged = true
-                    continue
+            if let pid = session.pid {
+                switch processExitAction(for: session) {
+                case .keep:
+                    break
+                case .remove:
+                    if !isProcessRunning(pid: pid) {
+                        Self.logger.info("Process \(pid) no longer running, ending session \(sessionId.prefix(8))")
+                        removeSession(sessionId: sessionId)
+                        stateChanged = true
+                        continue
+                    }
+                case .disconnect:
+                    if !isProcessRunning(pid: pid) {
+                        Self.logger.info("Process \(pid) no longer running, disconnecting session \(sessionId.prefix(8))")
+                        markOpencodeSessionDisconnected(sessionId: sessionId, reason: "pid-exit")
+                        stateChanged = true
+                        continue
+                    }
                 }
             }
 
@@ -2991,6 +3523,28 @@ actor SessionStore {
                     var updatedSession = session
                     Self.logger.info("opencode session \(sessionId.prefix(8), privacy: .public) active state expired after \(Int(quietDuration), privacy: .public)s quiet; marking idle")
                     writeDebugLogAsync("[opencode-lifecycle] activeQuietExpired session=\(sessionId) quietSeconds=\(Int(quietDuration)) limitSeconds=\(Int(quietLimit)) phase=\(String(describing: session.phase))")
+                    updatedSession.phase = .idle
+                    updatedSession.completionNotificationAt = nil
+                    interruptStalledTools(in: &updatedSession, includeWaitingForApproval: true)
+                    updatedSession.toolTracker.inProgress.removeAll()
+                    sessions[sessionId] = updatedSession
+                    stateChanged = true
+                    continue
+                }
+            }
+
+            if Self.quietExpiryHookProviders.contains(session.provider),
+               session.phase.isActive {
+                let quietDuration = now.timeIntervalSince(session.lastActivity)
+                let extended = hasRunningTools(in: session) || !session.toolTracker.inProgress.isEmpty
+                let quietLimit = extended
+                    ? hookOnlyRunningToolQuietExpirationSeconds
+                    : hookOnlyActiveQuietExpirationSeconds
+
+                if quietDuration > quietLimit {
+                    var updatedSession = session
+                    Self.logger.info("\(session.provider.rawValue, privacy: .public) session \(sessionId.prefix(8), privacy: .public) active state expired after \(Int(quietDuration), privacy: .public)s quiet; marking idle")
+                    writeDebugLogAsync("[\(session.provider.rawValue)-lifecycle] activeQuietExpired session=\(sessionId) quietSeconds=\(Int(quietDuration)) limitSeconds=\(Int(quietLimit)) phase=\(String(describing: session.phase))")
                     updatedSession.phase = .idle
                     updatedSession.completionNotificationAt = nil
                     interruptStalledTools(in: &updatedSession, includeWaitingForApproval: true)
@@ -3044,16 +3598,65 @@ actor SessionStore {
         }
     }
 
-    private func shouldRemoveWhenProcessExits(_ session: SessionState) -> Bool {
+    /// What to do when the pid recorded on a session is no longer running.
+    private enum ProcessExitAction {
+        /// Keep the session untouched (providers without a meaningful pid).
+        case keep
+        /// Drop the session — the pid WAS the user's process (Claude/1.x TUI).
+        case remove
+        /// Keep the row and history but detach it from the dead daemon
+        /// (opencode 2.x command-socket-only sessions, decision B).
+        case disconnect
+    }
+
+    private func processExitAction(for session: SessionState) -> ProcessExitAction {
         switch session.provider {
-        case .codex, .antigravity:
+        case .codex, .antigravity, .trae, .workbuddy, .minimax:
             // Codex runtime pids are best-effort hints for focusing a live turn.
-            // Antigravity sessions are owned by the Antigravity app/LS and have no
-            // per-session pid; completed sessions remain visible until dismissed.
-            return false
-        case .claude, .opencode, .cursor:
-            return true
+            // Antigravity/Trae/WorkBuddy sessions are owned by their desktop apps
+            // and have no per-session pid; completed sessions remain visible
+            // until dismissed.
+            return .keep
+        case .claude, .cursor:
+            return .remove
+        case .opencode:
+            // 1.x: the pid is the user's TUI process, exiting means the user
+            // closed it. 2.x: the pid is the shared service daemon, whose
+            // lifetime is not the user's intent — never batch-delete; move to
+            // the disconnected phase instead (decision B).
+            if session.opencodeCapabilities?.commandSocketOnly == true {
+                return .disconnect
+            }
+            return .remove
         }
+    }
+
+    /// Move an opencode session into the disconnected phase (decision B).
+    ///
+    /// Keeps the row and its history (opencode history is NOT reloaded from
+    /// disk, so dropping the SessionState would lose it for good) while
+    /// detaching the dead daemon binding: host/hostResolvedForPid/pid are
+    /// cleared so the host badge cannot hang on a dead process and a later
+    /// daemon restart can re-resolve the host from the new pid.
+    private func markOpencodeSessionDisconnected(sessionId: String, reason: String) {
+        guard var session = sessions[sessionId], session.provider == .opencode else { return }
+        guard session.phase != .disconnected else { return }
+        guard session.phase.canTransition(to: .disconnected) else { return }
+
+        interruptStalledTools(in: &session, includeWaitingForApproval: true)
+        session.toolTracker.inProgress.removeAll()
+        session.phase = .disconnected
+        session.pendingQuestionContext = nil
+        session.completionNotificationAt = nil
+        // TTL is measured from the moment of disconnect.
+        session.lastActivity = Date()
+        session.host = nil
+        session.hostResolvedForPid = nil
+        session.pid = nil
+        clearHostResolution(sessionId: sessionId)
+        cancelPermissionPromptNotification(sessionId: sessionId)
+        sessions[sessionId] = session
+        writeDebugLogAsync("[opencode-lifecycle] disconnected session=\(sessionId.prefix(12)) reason=\(reason)")
     }
 
     /// Check if a process is still running
@@ -3076,8 +3679,59 @@ actor SessionStore {
     // MARK: - State Publishing
 
     private func publishState() {
+        refreshHostsIfNeeded()
         let sortedSessions = Array(sessions.values).sorted { $0.projectName < $1.projectName }
         sessionsSubject.send(sortedSessions)
+    }
+
+    /// Kick host detection for every session whose pid is new or changed.
+    /// Runs synchronously only to compare ids; the `ps` work happens in a
+    /// detached task.
+    private func refreshHostsIfNeeded() {
+        for (sessionId, session) in sessions {
+            guard let pid = session.pid else {
+                if session.host != nil || session.hostResolvedForPid != nil {
+                    sessions[sessionId]?.host = nil
+                    sessions[sessionId]?.hostResolvedForPid = nil
+                }
+                continue
+            }
+            if session.hostResolvedForPid == pid, session.host != nil { continue }
+            scheduleHostResolution(sessionId: sessionId, pid: pid, provider: session.provider)
+        }
+    }
+
+    /// Drop every pending/known host resolution for a session.
+    private func clearHostResolution(sessionId: String) {
+        hostResolutionTokens.removeValue(forKey: sessionId)
+        hostResolutionInFlight.removeValue(forKey: sessionId)
+    }
+
+    private func scheduleHostResolution(sessionId: String, pid: Int, provider: SessionProvider) {
+        // Already probing this exact pid: the pending task will publish, and a
+        // duplicate walk would only discard the first result.
+        if hostResolutionInFlight[sessionId] == pid { return }
+        hostResolutionInFlight[sessionId] = pid
+        let token = UUID()
+        hostResolutionTokens[sessionId] = token
+        let detector = hostDetector
+        Task.detached(priority: .utility) { [weak self] in
+            let host = detector.host(for: pid, provider: provider)
+            await self?.applyResolvedHost(sessionId: sessionId, pid: pid, token: token, host: host)
+        }
+    }
+
+    private func applyResolvedHost(sessionId: String, pid: Int, token: UUID, host: SessionHost) {
+        if hostResolutionInFlight[sessionId] == pid {
+            hostResolutionInFlight.removeValue(forKey: sessionId)
+        }
+        guard hostResolutionTokens[sessionId] == token,
+              var session = sessions[sessionId],
+              session.pid == pid else { return }
+        session.host = host
+        session.hostResolvedForPid = pid
+        sessions[sessionId] = session
+        publishState()
     }
 
     /// Hold the prompt notification briefly so an auto-answered prompt
@@ -3148,6 +3802,8 @@ actor SessionStore {
             task.cancel()
         }
         sessions.removeAll()
+        hostResolutionTokens.removeAll()
+        hostResolutionInFlight.removeAll()
         claudeSyncTasks.removeAll()
         claudeReads.removeAll()
         for task in codexSyncTasks.values { task.cancel() }
@@ -3165,6 +3821,7 @@ actor SessionStore {
         earlyChatItemBuffer.removeAll()
         provisionalSessionPids.removeAll()
         opencodeCompletionNotifiedSessions.removeAll()
+        pendingOpencodeCapabilities.removeAll()
         #if DEBUG
         runtimeMetadataDisabledForTesting = true
         #endif
@@ -3205,6 +3862,14 @@ actor SessionStore {
     func setSessionPidForTesting(sessionId: String, pid: Int?) {
         guard var session = sessions[sessionId] else { return }
         session.pid = pid
+        sessions[sessionId] = session
+        publishState()
+    }
+
+    func setSessionHostForTesting(sessionId: String, host: SessionHost, resolvedForPid pid: Int) {
+        guard var session = sessions[sessionId] else { return }
+        session.host = host
+        session.hostResolvedForPid = pid
         sessions[sessionId] = session
         publishState()
     }

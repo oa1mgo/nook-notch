@@ -60,8 +60,13 @@ final class KeyboardTargetResolverTests: XCTestCase {
 /// layer's handleKeyDown cannot: SessionListView.swift:23-29.
 final class InlineApprovalPredicateTests: XCTestCase {
 
-    private func session(phase: SessionPhase) -> SessionState {
-        SessionState(sessionId: "ses_test", cwd: "/tmp/test", phase: phase)
+    private struct StubCapability: PromptCapabilityResolving {
+        let result: Bool
+        func canReply(to prompt: PromptMeta, session: SessionState) -> Bool { result }
+    }
+
+    private func session(phase: SessionPhase, meta: PromptMeta?) -> SessionState {
+        SessionState(sessionId: "ses_test", cwd: "/tmp/test", phase: phase, promptMeta: meta)
     }
 
     private func approvalPhase(toolName: String) -> SessionPhase {
@@ -73,14 +78,34 @@ final class InlineApprovalPredicateTests: XCTestCase {
         ))
     }
 
+    private func permissionMeta(_ toolName: String) -> PromptMeta {
+        PromptMeta(kind: .permission, toolName: toolName)
+    }
+
     func testWaitingForApprovalWithBashShowsInlineButtons() {
-        XCTAssertTrue(session(phase: approvalPhase(toolName: "Bash")).showsInlineApprovalButtons)
+        let session = session(phase: approvalPhase(toolName: "Bash"), meta: permissionMeta("Bash"))
+        XCTAssertTrue(session.showsInlineApprovalButtons(using: StubCapability(result: true)))
     }
 
     func testWaitingForApprovalWithAskUserQuestionHidesInlineButtons() {
-        // AskUserQuestion routes to "Go to Terminal", not Y/N/A
+        // AskUserQuestion routes to the question/Open path, not Y/N/A
         // (ToolKind.classify lowercases: "askuserquestion" → .askUserQuestion).
-        XCTAssertFalse(session(phase: approvalPhase(toolName: "AskUserQuestion")).showsInlineApprovalButtons)
+        let session = session(
+            phase: approvalPhase(toolName: "AskUserQuestion"),
+            meta: permissionMeta("AskUserQuestion")
+        )
+        XCTAssertFalse(session.showsInlineApprovalButtons(using: StubCapability(result: true)))
+    }
+
+    func testWaitingForApprovalWithoutLiveChannelShowsNoInlineButtons() {
+        let session = session(phase: approvalPhase(toolName: "Bash"), meta: permissionMeta("Bash"))
+        XCTAssertFalse(session.showsInlineApprovalButtons(using: StubCapability(result: false)))
+    }
+
+    func testWaitingForApprovalWithoutPermissionMetaShowsNoInlineButtons() {
+        // Safety net: phase alone would render fake Y/N/A buttons.
+        let session = session(phase: approvalPhase(toolName: "Bash"), meta: nil)
+        XCTAssertFalse(session.showsInlineApprovalButtons(using: StubCapability(result: true)))
     }
 
     func testTerminalApprovalIsNotAnInlineTarget() {
@@ -89,11 +114,13 @@ final class InlineApprovalPredicateTests: XCTestCase {
         let phase = SessionPhase.waitingForTerminalApproval(PermissionContext(
             toolUseId: "tool-1", toolName: "Bash", toolInput: nil, receivedAt: fixedDate(10)
         ))
-        XCTAssertFalse(session(phase: phase).showsInlineApprovalButtons)
+        let session = session(phase: phase, meta: permissionMeta("Bash"))
+        XCTAssertFalse(session.showsInlineApprovalButtons(using: StubCapability(result: true)))
     }
 
     func testNonApprovalPhasesAreNotInlineTargets() {
-        XCTAssertFalse(session(phase: .waitingForInput).showsInlineApprovalButtons)
-        XCTAssertFalse(session(phase: .idle).showsInlineApprovalButtons)
+        let stub = StubCapability(result: true)
+        XCTAssertFalse(session(phase: .waitingForInput, meta: nil).showsInlineApprovalButtons(using: stub))
+        XCTAssertFalse(session(phase: .idle, meta: nil).showsInlineApprovalButtons(using: stub))
     }
 }

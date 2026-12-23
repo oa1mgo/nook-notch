@@ -121,6 +121,12 @@ final class SessionRuntime {
                     generation: generation
                 )
             },
+            onAnswerRouteChanged: { sessionId, toolUseId, available in
+                ingress.enqueue(
+                    [.answerRouteChanged(sessionId: sessionId, toolUseId: toolUseId, available: available)],
+                    generation: generation
+                )
+            },
             onCodexEvent: { event in
                 ingress.enqueue([Self.sessionEvent(from: event)], generation: generation)
             },
@@ -137,6 +143,24 @@ final class SessionRuntime {
                 ingress.enqueue(events, generation: generation)
             },
             onAntigravityBatch: { batch in
+                var events: [SessionEvent] = batch.chatItemUpdates.isEmpty
+                    ? [] : [.realtimeChatItemBatch(batch.chatItemUpdates)]
+                events.append(contentsOf: batch.passthroughEvents.map(Self.sessionEvent(from:)))
+                ingress.enqueue(events, generation: generation)
+            },
+            onTraeBatch: { batch in
+                var events: [SessionEvent] = batch.chatItemUpdates.isEmpty
+                    ? [] : [.realtimeChatItemBatch(batch.chatItemUpdates)]
+                events.append(contentsOf: batch.passthroughEvents.map(Self.sessionEvent(from:)))
+                ingress.enqueue(events, generation: generation)
+            },
+            onWorkBuddyBatch: { batch in
+                var events: [SessionEvent] = batch.chatItemUpdates.isEmpty
+                    ? [] : [.realtimeChatItemBatch(batch.chatItemUpdates)]
+                events.append(contentsOf: batch.passthroughEvents.map(Self.sessionEvent(from:)))
+                ingress.enqueue(events, generation: generation)
+            },
+            onMiniMaxBatch: { batch in
                 var events: [SessionEvent] = batch.chatItemUpdates.isEmpty
                     ? [] : [.realtimeChatItemBatch(batch.chatItemUpdates)]
                 events.append(contentsOf: batch.passthroughEvents.map(Self.sessionEvent(from:)))
@@ -163,6 +187,14 @@ final class SessionRuntime {
             return .opencodePermissionReplied(sessionId: sessionId, requestId: requestId, reply: reply)
         case .serverPortReceived(let sessionId, let port, let version, let pid):
             return .opencodeServerPortReceived(sessionId: sessionId, port: port, version: version, pid: pid)
+        case .capabilitiesReceived(let sessionId, let cwd, let pid, let protocolVersion, let commandSocketOnly, let formReply):
+            return .opencodeCapabilitiesReceived(sessionId: sessionId, cwd: cwd, pid: pid, protocolVersion: protocolVersion, commandSocketOnly: commandSocketOnly, formReply: formReply)
+        case .executionFailed(let sessionId, let cwd, let error):
+            return .opencodeStoppedWithOutcome(sessionId: sessionId, cwd: cwd, outcome: .failed(error))
+        case .executionInterrupted(let sessionId, let cwd, let reason):
+            return .opencodeStoppedWithOutcome(sessionId: sessionId, cwd: cwd, outcome: .interrupted(reason: reason))
+        case .sessionRemoved(let sessionId, let cwd, let reason):
+            return .opencodeSessionRemoved(sessionId: sessionId, cwd: cwd, reason: reason)
         case .subagentStarted(let sessionId, let taskToolId):
             // The adapter has already rewritten a child ID to its parent.
             return .subagentStarted(sessionId: sessionId, taskToolId: taskToolId)
@@ -197,14 +229,53 @@ final class SessionRuntime {
 
     private nonisolated static func sessionEvent(from event: AntigravitySessionEvent) -> SessionEvent {
         switch event {
+        case .sessionStart(let sessionId, let cwd, let pid):
+            return .antigravitySessionStarted(sessionId: sessionId, cwd: cwd, pid: pid)
+        case .processingStarted(let sessionId, let cwd, let pid):
+            return .antigravityProcessingStarted(sessionId: sessionId, cwd: cwd, pid: pid)
+        case .waitingForInput(let sessionId, let cwd, let meta, let pid):
+            return .antigravityWaitingForInput(sessionId: sessionId, cwd: cwd, meta: meta, pid: pid)
+        case .stop(let sessionId, let cwd, let terminationReason, let error, let pid):
+            return .antigravityStopped(sessionId: sessionId, cwd: cwd, terminationReason: terminationReason, error: error, pid: pid)
+        }
+    }
+
+    private nonisolated static func sessionEvent(from event: TraeSessionEvent) -> SessionEvent {
+        switch event {
         case .sessionStart(let sessionId, let cwd):
-            return .antigravitySessionStarted(sessionId: sessionId, cwd: cwd)
+            return .traeSessionStarted(sessionId: sessionId, cwd: cwd)
         case .processingStarted(let sessionId, let cwd):
-            return .antigravityProcessingStarted(sessionId: sessionId, cwd: cwd)
-        case .waitingForInput(let sessionId, let cwd):
-            return .antigravityWaitingForInput(sessionId: sessionId, cwd: cwd)
-        case .stop(let sessionId, let cwd, let terminationReason, let error):
-            return .antigravityStopped(sessionId: sessionId, cwd: cwd, terminationReason: terminationReason, error: error)
+            return .traeProcessingStarted(sessionId: sessionId, cwd: cwd)
+        case .waitingForInput(let sessionId, let cwd, let meta):
+            return .traeWaitingForInput(sessionId: sessionId, cwd: cwd, meta: meta)
+        case .stop(let sessionId, let cwd, let status):
+            return .traeStopped(sessionId: sessionId, cwd: cwd, status: status)
+        }
+    }
+
+    private nonisolated static func sessionEvent(from event: WorkBuddySessionEvent) -> SessionEvent {
+        switch event {
+        case .sessionStart(let sessionId, let cwd):
+            return .workbuddySessionStarted(sessionId: sessionId, cwd: cwd)
+        case .processingStarted(let sessionId, let cwd):
+            return .workbuddyProcessingStarted(sessionId: sessionId, cwd: cwd)
+        case .waitingForInput(let sessionId, let cwd, let meta):
+            return .workbuddyWaitingForInput(sessionId: sessionId, cwd: cwd, meta: meta)
+        case .stop(let sessionId, let cwd, let status):
+            return .workbuddyStopped(sessionId: sessionId, cwd: cwd, status: status)
+        }
+    }
+
+    private nonisolated static func sessionEvent(from event: MiniMaxSessionEvent) -> SessionEvent {
+        switch event {
+        case .sessionStart(let sessionId, let cwd):
+            return .minimaxSessionStarted(sessionId: sessionId, cwd: cwd)
+        case .processingStarted(let sessionId, let cwd):
+            return .minimaxProcessingStarted(sessionId: sessionId, cwd: cwd)
+        case .waitingForInput(let sessionId, let cwd, let meta):
+            return .minimaxWaitingForInput(sessionId: sessionId, cwd: cwd, meta: meta)
+        case .stop(let sessionId, let cwd, let status):
+            return .minimaxStopped(sessionId: sessionId, cwd: cwd, status: status)
         }
     }
 

@@ -17,28 +17,25 @@ Nook turns the MacBook notch into a compact desktop control layer. Agent session
 2. **Buffer is a platform behavior problem, not a geometry problem** (macOS NSScroller gutter is direction-sensitive)
 3. **Extract helpers beats writing comments** (single source of truth — cross-file magic numbers must become functions)
 
-### 2.2 Project-level specs (read on demand when touching the relevant module)
+### 2.2 Project docs index
 
-| Spec | When to read |
+All specs / debug notes / architecture docs are indexed in [`docs/README.md`](docs/README.md), grouped by topic with a "when to read" column. Don't guess from filenames — check the index first.
+
+Must-read before touching these modules (also present in the index; listing the high-frequency ones here):
+
+| Module | Required reading |
 |---|---|
-| [`docs/architecture/2026-10-22-architecture-governance.md`](docs/architecture/2026-10-22-architecture-governance.md) | Before changing app/session runtime ownership, session resource cleanup, or test-host bootstrap |
-| [`docs/architecture/2026-10-22-claude-read-lifecycle.md`](docs/architecture/2026-10-22-claude-read-lifecycle.md) | Before changing Claude file reads, cursor ownership, history sync, or in-flight result commits |
-| [`docs/architecture/2026-10-22-session-ingress-governance.md`](docs/architecture/2026-10-22-session-ingress-governance.md) | Before changing socket event ordering, provider registration, or pending chat-item budgets |
-| [`docs/specs/2026-07-07-picker-height-and-broadcast-pattern.md`](docs/specs/2026-07-07-picker-height-and-broadcast-pattern.md) | Before changing any settings / agents / performance picker behavior |
-| [`docs/specs/2026-07-01-picker-panel-height-redesign.md`](docs/specs/2026-07-01-picker-panel-height-redesign.md) | Before changing panel height / scrollbar code |
-| [`docs/specs/2026-06-17-opencode-v1.17-compatibility-matrix.md`](docs/specs/2026-06-17-opencode-v1.17-compatibility-matrix.md) | Before changing opencode adapter / plugin (see §3.3 version caveat) |
-| [`docs/specs/2026-06-11-unified-chatitem-middle-layer-design.md`](docs/specs/2026-06-11-unified-chatitem-middle-layer-design.md) | Before changing ChatItem middle layer / adding a provider |
-| [`docs/specs/2026-07-10-opencode-permission-handling.md`](docs/specs/2026-07-10-opencode-permission-handling.md) | Before changing permission.asked/replied flow, approval bar, auto-expand |
-| [`docs/specs/2026-09-02-question-tool-notch-prompt-design.md`](docs/specs/2026-09-02-question-tool-notch-prompt-design.md) | Before changing question panel / reply path / QuestionReplyProvider |
-| [`docs/specs/2026-08-09-opencode-server-api-input.md`](docs/specs/2026-08-09-opencode-server-api-input.md) | Before changing user-input path (server API vs tmux send-keys) |
-| [`docs/specs/2026-08-13-opencode-multi-instance-pid-isolation.md`](docs/specs/2026-08-13-opencode-multi-instance-pid-isolation.md) | Before touching multi-instance pid/port/command-socket mapping |
-| Other specs | See `docs/specs/` directory, pick by topic |
+| Any UI / SwiftUI | [`docs/architecture/swiftui-macos-lessons.md`](docs/architecture/swiftui-macos-lessons.md) |
+| Picker (settings / agents / performance) | [`docs/specs/2026-07-07-picker-height-and-broadcast-pattern.md`](docs/specs/2026-07-07-picker-height-and-broadcast-pattern.md) |
+| Panel height / scrollbar | [`docs/specs/2026-07-01-picker-panel-height-redesign.md`](docs/specs/2026-07-01-picker-panel-height-redesign.md) |
+| ChatItem middle layer / new provider | [`docs/specs/2026-06-11-unified-chatitem-middle-layer-design.md`](docs/specs/2026-06-11-unified-chatitem-middle-layer-design.md) |
+| opencode adapter / plugin | [`docs/specs/2026-06-17-opencode-v1.17-compatibility-matrix.md`](docs/specs/2026-06-17-opencode-v1.17-compatibility-matrix.md) (see §3.3 version caveat) |
+| Session runtime / ingress / Claude reads | `docs/architecture/2026-10-22-*.md` |
+| Peek (closed-state notification bar) | [`docs/specs/2026-12-01-peek-agent-live-status.md`](docs/specs/2026-12-01-peek-agent-live-status.md) |
 
-### 2.3 Project-level debug docs (read when diagnosing specific bugs)
+### 2.3 Debug docs
 
-- [`docs/debug/2026-06-23-bug-j-reasoning-flush.md`](docs/debug/2026-06-23-bug-j-reasoning-flush.md) — intermittent "reasoning block at end of chat" investigation
-- [`docs/debug/2026-07-23-subagent-cleanup-bug.md`](docs/debug/2026-07-23-subagent-cleanup-bug.md) — subagent child session incorrectly surfacing as new top-level session (fixed, 3-layer)
-- More: `docs/debug/`
+Before reproducing a bug, check §3 of [`docs/README.md`](docs/README.md) for an existing root-cause note (reasoning flush, subagent impersonating a new session, opencode stuck on working, history loss after restart, etc.).
 
 ## 3. Hard Constraints (violating these regresses known bugs)
 
@@ -67,6 +64,10 @@ Example: header height = `settingsPageHeaderHeight(for: geometry)` (in `Settings
 Before changing opencode adapter: read the v1.17 compatibility matrix. The PRIMARY vs DEFENSIVE detection paths have explicit design rationale (see `question.asked` dual-path) — do NOT casually merge them.
 
 **Version caveat**: the matrix's detailed verification covers opencode v1.15.13 / v1.17.x. v1.18+ has a measured subset only (event frequencies from `/tmp/nook-debug.log` + the `session.idle` loss gap, 2026-10-23). Event names/payloads may still drift — re-run the spec's "复测方法" section before trusting it on newer versions.
+
+**opencode 2.x is fully disconnected (measured 2.5.1, 2026-12-16)**: the plugin module contract changed (`default` must be `{ id, setup }`, not the v1 `server()` function), so `~/.config/opencode/plugins/nook` fails to load and Nook receives **zero** events. The whole event vocabulary was also renamed (`session.idle` → `session.execution.succeeded`, `message.part.*` → `session.text.*` / `session.tool.*`). See "opencode 2.x 实测" in the matrix before touching anything opencode-related.
+
+**2.x session 生命周期陷阱**：不要用 `SessionPhase.ended` 表示「断连但保留会话」——`recheckAllSessions` 每 3 秒把 `.ended` 直接 `removeSession`，且它是终态、无法恢复。决策 B（保留会话行）必须用**新的断连态**：可逆 + TTL 回收 + 断连时清 `host`/`hostResolvedForPid`。新增 case 时注意对 `SessionPhase` 穷举 switch 的文件有 5 个（`SessionPhaseHelpers` / `StatusIcons` / `SessionListView` / `PeekStatusResolver` / `KeyboardTargetResolver`），全都没有 `default`，漏改即编译失败。详见 matrix §4.3 与 §4.4。
 
 ## 4. Progress Tracking (Critical)
 

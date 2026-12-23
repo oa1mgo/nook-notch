@@ -73,6 +73,45 @@ final class HookSocketPermissionCleanupTests: XCTestCase {
         XCTAssertEqual(response.decision, "allow", "New turn's permission socket must still receive approval response")
     }
 
+    func testAnswerRouteChangesFireOncePerTransition() async throws {
+        let path = "/tmp/nook-route-\(UUID().uuidString).sock"
+        let server = HookSocketServer(socketPath: path)
+        defer { server.stop() }
+
+        let routes = RouteRecorder()
+        let available = expectation(description: "route became available")
+        let revoked = expectation(description: "route revoked after reply")
+        let registered = expectation(description: "permission request delivered")
+        server.start(callbacks: HookSocketCallbacks(
+            onEvent: { received in
+                if received.event == "PermissionRequest" { registered.fulfill() }
+            },
+            onAnswerRouteChanged: { sessionId, toolUseId, isAvailable in
+                routes.append(sessionId: sessionId, toolUseId: toolUseId, available: isAvailable)
+                if isAvailable { available.fulfill() } else { revoked.fulfill() }
+            }
+        ))
+        let listening = await server.isListeningForTesting()
+        XCTAssertTrue(listening)
+
+        let client = try sendHook(event: "PermissionRequest", status: "waiting_for_approval", toolId: "route-1", to: path)
+        defer { close(client) }
+        await fulfillment(of: [registered, available], timeout: 2)
+
+        XCTAssertTrue(server.hasPendingPermission(toolUseId: "route-1"))
+        XCTAssertFalse(server.hasPendingPermission(toolUseId: "route-other"))
+
+        server.respondToPermission(toolUseId: "route-1", decision: "allow")
+        await fulfillment(of: [revoked], timeout: 2)
+
+        XCTAssertFalse(server.hasPendingPermission(toolUseId: "route-1"))
+        XCTAssertEqual(
+            routes.snapshot.map(\.available),
+            [true, false],
+            "Each availability transition must be published exactly once"
+        )
+    }
+
     private func verifyCleanup(event: String, closesSecond: Bool) async throws {
         let path = "/tmp/nook-perm-\(UUID().uuidString).sock"
         let server = HookSocketServer(socketPath: path)
@@ -164,5 +203,28 @@ final class HookSocketPermissionCleanupTests: XCTestCase {
             close(client)
             throw error
         }
+    }
+}
+
+private final class RouteRecorder: @unchecked Sendable {
+    struct Event {
+        let sessionId: String
+        let toolUseId: String
+        let available: Bool
+    }
+
+    private let lock = NSLock()
+    private var events: [Event] = []
+
+    func append(sessionId: String, toolUseId: String, available: Bool) {
+        lock.lock()
+        events.append(Event(sessionId: sessionId, toolUseId: toolUseId, available: available))
+        lock.unlock()
+    }
+
+    var snapshot: [Event] {
+        lock.lock()
+        defer { lock.unlock() }
+        return events
     }
 }

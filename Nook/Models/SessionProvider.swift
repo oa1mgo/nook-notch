@@ -13,6 +13,9 @@ enum SessionProvider: String, Codable, Equatable, Sendable, CaseIterable {
     case opencode
     case cursor
     case antigravity
+    case trae
+    case workbuddy
+    case minimax
 
     var displayName: String {
         switch self {
@@ -21,6 +24,9 @@ enum SessionProvider: String, Codable, Equatable, Sendable, CaseIterable {
         case .opencode: return "OpenCode"
         case .cursor: return "Cursor"
         case .antigravity: return "Antigravity"
+        case .trae: return "Trae"
+        case .workbuddy: return "WorkBuddy"
+        case .minimax: return "MiniMax Code"
         }
     }
 
@@ -31,6 +37,9 @@ enum SessionProvider: String, Codable, Equatable, Sendable, CaseIterable {
         case .opencode: return "terminal"
         case .cursor: return "cube"
         case .antigravity: return "sparkles"
+        case .trae: return "paperplane"
+        case .workbuddy: return "bubble.left.and.bubble.right"
+        case .minimax: return "octagon"
         }
     }
 
@@ -41,6 +50,20 @@ enum SessionProvider: String, Codable, Equatable, Sendable, CaseIterable {
         case .opencode: return ".config/opencode"
         case .cursor: return ".cursor"
         case .antigravity: return ".gemini/config"
+        case .trae: return ".trae"
+        case .workbuddy: return ".workbuddy"
+        case .minimax: return ".minimax"
+        }
+    }
+
+    /// Name of the desktop app Nook can only bring to the front, for providers
+    /// whose hooks cannot answer a prompt inline. `nil` for CLI providers.
+    var desktopAppName: String? {
+        switch self {
+        case .trae: return "Trae"
+        case .workbuddy: return "WorkBuddy"
+        case .minimax: return "MiniMax Code"
+        case .claude, .codex, .opencode, .cursor, .antigravity: return nil
         }
     }
 
@@ -62,7 +85,7 @@ enum SessionProvider: String, Codable, Equatable, Sendable, CaseIterable {
     var needsHookPlaceholders: Bool {
         switch self {
         case .claude, .codex: return false
-        case .opencode, .cursor, .antigravity: return true
+        case .opencode, .cursor, .antigravity, .trae, .workbuddy, .minimax: return true
         }
     }
 }

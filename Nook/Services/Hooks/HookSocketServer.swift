@@ -117,14 +117,25 @@ typealias CodexHookEventHandler = @Sendable (CodexSessionEvent) -> Void
 nonisolated struct HookSocketCallbacks: Sendable {
     let onEvent: HookEventHandler
     var onPermissionFailure: PermissionFailureHandler? = nil
+    var onAnswerRouteChanged: AnswerRouteChangeHandler? = nil
     var onCodexEvent: CodexHookEventHandler? = nil
     var onOpencodeBatch: (@Sendable (OpencodeChatItemAdapter.AdaptResult) -> Void)? = nil
     var onCursorBatch: (@Sendable (CursorChatItemAdapter.Result) -> Void)? = nil
     var onAntigravityBatch: (@Sendable (AntigravityChatItemAdapter.Result) -> Void)? = nil
+    var onTraeBatch: (@Sendable (TraeChatItemAdapter.Result) -> Void)? = nil
+    var onWorkBuddyBatch: (@Sendable (WorkBuddyChatItemAdapter.Result) -> Void)? = nil
+    var onMiniMaxBatch: (@Sendable (MiniMaxChatItemAdapter.Result) -> Void)? = nil
 }
 
 /// Callback for permission response failures (socket died)
 typealias PermissionFailureHandler = @Sendable (_ sessionId: String, _ toolUseId: String) -> Void
+
+/// Callback for Claude answer-route availability changes.
+///
+/// Fires exactly once per availability transition, outside `permissionsLock`:
+/// `true` when a pending permission is registered, `false` when it is replied
+/// to, cleaned up, or the socket write fails.
+typealias AnswerRouteChangeHandler = @Sendable (_ sessionId: String, _ toolUseId: String, _ available: Bool) -> Void
 
 /// Unix domain socket server that receives events from Claude Code hooks
 /// Uses GCD DispatchSource for non-blocking I/O
@@ -140,7 +151,11 @@ class HookSocketServer {
     private var opencodeBatchHandler: (@Sendable (OpencodeChatItemAdapter.AdaptResult) -> Void)?
     private var cursorBatchHandler: (@Sendable (CursorChatItemAdapter.Result) -> Void)?
     private var antigravityBatchHandler: (@Sendable (AntigravityChatItemAdapter.Result) -> Void)?
+    private var traeBatchHandler: (@Sendable (TraeChatItemAdapter.Result) -> Void)?
+    private var workBuddyBatchHandler: (@Sendable (WorkBuddyChatItemAdapter.Result) -> Void)?
+    private var minimaxBatchHandler: (@Sendable (MiniMaxChatItemAdapter.Result) -> Void)?
     private var permissionFailureHandler: PermissionFailureHandler?
+    private var answerRouteChangeHandler: AnswerRouteChangeHandler?
     private let queue = DispatchQueue(label: "com.celestial.Nook.socket", qos: .userInitiated)
 
     /// Pending permission requests indexed by toolUseId
@@ -176,7 +191,11 @@ class HookSocketServer {
         opencodeBatchHandler = callbacks.onOpencodeBatch
         cursorBatchHandler = callbacks.onCursorBatch
         antigravityBatchHandler = callbacks.onAntigravityBatch
+        traeBatchHandler = callbacks.onTraeBatch
+        workBuddyBatchHandler = callbacks.onWorkBuddyBatch
+        minimaxBatchHandler = callbacks.onMiniMaxBatch
         permissionFailureHandler = callbacks.onPermissionFailure
+        answerRouteChangeHandler = callbacks.onAnswerRouteChanged
 
         unlink(boundSocketPath)
 
@@ -265,13 +284,20 @@ class HookSocketServer {
         opencodeBatchHandler = nil
         cursorBatchHandler = nil
         antigravityBatchHandler = nil
+        traeBatchHandler = nil
+        workBuddyBatchHandler = nil
+        minimaxBatchHandler = nil
 
         permissionsLock.lock()
-        for (_, pending) in pendingPermissions {
-            close(pending.clientSocket)
-        }
+        let stalePendings = Array(pendingPermissions.values)
         pendingPermissions.removeAll()
         permissionsLock.unlock()
+
+        for pending in stalePendings {
+            close(pending.clientSocket)
+            answerRouteChangeHandler?(pending.sessionId, pending.toolUseId, false)
+        }
+        answerRouteChangeHandler = nil
 
         cacheLock.lock()
         toolUseIdCache.removeAll()
@@ -299,6 +325,14 @@ class HookSocketServer {
         return pendingPermissions.values.contains { $0.sessionId == sessionId }
     }
 
+    /// Precise answer-route check: the pending request for this exact
+    /// `toolUseId` can still be answered through the Claude hook socket.
+    func hasPendingPermission(toolUseId: String) -> Bool {
+        permissionsLock.lock()
+        defer { permissionsLock.unlock() }
+        return pendingPermissions[toolUseId] != nil
+    }
+
     /// Get the pending permission details for a session (if any)
     func getPendingPermission(sessionId: String) -> (toolName: String?, toolId: String?, toolInput: [String: AnyCodable]?)? {
         permissionsLock.lock()
@@ -319,17 +353,22 @@ class HookSocketServer {
 
         logger.debug("Tool completed externally, closing socket for \(pending.sessionId.prefix(8)) tool:\(toolUseId.prefix(12))")
         close(pending.clientSocket)
+        answerRouteChangeHandler?(pending.sessionId, toolUseId, false)
     }
 
     private func cleanupPendingPermissions(sessionId: String) {
         permissionsLock.lock()
         let matching = pendingPermissions.filter { $0.value.sessionId == sessionId }
-        for (toolUseId, pending) in matching {
-            logger.debug("Cleaning up stale permission for \(sessionId.prefix(8)) tool:\(toolUseId.prefix(12))")
-            close(pending.clientSocket)
+        for (toolUseId, _) in matching {
             pendingPermissions.removeValue(forKey: toolUseId)
         }
         permissionsLock.unlock()
+
+        for (toolUseId, pending) in matching {
+            logger.debug("Cleaning up stale permission for \(sessionId.prefix(8)) tool:\(toolUseId.prefix(12))")
+            close(pending.clientSocket)
+            answerRouteChangeHandler?(sessionId, toolUseId, false)
+        }
     }
 
     // MARK: - Tool Use ID Cache
@@ -505,6 +544,39 @@ class HookSocketServer {
             close(clientSocket)
             logger.debug("Antigravity event skipped by adapter: event=\(eventName)")
 
+        case .traeChatItems(let batch):
+            close(clientSocket)
+            for event in batch.passthroughEvents {
+                socketLog("Received Trae passthrough: \(String(describing: event))")
+            }
+            traeBatchHandler?(batch)
+
+        case .traeSkipped(let eventName):
+            close(clientSocket)
+            logger.debug("Trae event skipped by adapter: event=\(eventName)")
+
+        case .workBuddyChatItems(let batch):
+            close(clientSocket)
+            for event in batch.passthroughEvents {
+                socketLog("Received WorkBuddy passthrough: \(String(describing: event))")
+            }
+            workBuddyBatchHandler?(batch)
+
+        case .workBuddySkipped(let eventName):
+            close(clientSocket)
+            logger.debug("WorkBuddy event skipped by adapter: event=\(eventName)")
+
+        case .minimaxChatItems(let batch):
+            close(clientSocket)
+            for event in batch.passthroughEvents {
+                socketLog("Received MiniMax passthrough: \(String(describing: event))")
+            }
+            minimaxBatchHandler?(batch)
+
+        case .minimaxSkipped(let eventName):
+            close(clientSocket)
+            logger.debug("MiniMax event skipped by adapter: event=\(eventName)")
+
         case .unknown:
             let raw = String(data: data, encoding: .utf8) ?? "?"
             socketLog("Failed to parse event (raw=\(raw))")
@@ -521,6 +593,12 @@ class HookSocketServer {
         case cursorSkipped(eventName: String)
         case antigravityChatItems(AntigravityChatItemAdapter.Result)
         case antigravitySkipped(eventName: String)
+        case traeChatItems(TraeChatItemAdapter.Result)
+        case traeSkipped(eventName: String)
+        case workBuddyChatItems(WorkBuddyChatItemAdapter.Result)
+        case workBuddySkipped(eventName: String)
+        case minimaxChatItems(MiniMaxChatItemAdapter.Result)
+        case minimaxSkipped(eventName: String)
         case unsupportedCodex(eventName: String)
         case unknown
     }
@@ -536,6 +614,38 @@ class HookSocketServer {
                 return .antigravityChatItems(result)
             }
             return .antigravitySkipped(eventName: antigravityEnvelope.hookEventName)
+        }
+
+        if let traeEnvelope = try? JSONDecoder().decode(TraeHookEnvelope.self, from: data),
+           traeEnvelope.isTraePayload {
+            let result = TraeChatItemAdapter.shared.adaptAndConvert(traeEnvelope)
+            if !result.chatItemUpdates.isEmpty || !result.passthroughEvents.isEmpty {
+                return .traeChatItems(result)
+            }
+            return .traeSkipped(eventName: traeEnvelope.hookEventName)
+        }
+
+        // WorkBuddy is Claude-compatible, so it must be checked by its bridge
+        // origin before the broad Claude decoder below. Placed after Trae and
+        // before Cursor per the provider decode-order contract.
+        if let workBuddyEnvelope = try? JSONDecoder().decode(WorkBuddyHookEnvelope.self, from: data),
+           workBuddyEnvelope.isWorkBuddyPayload {
+            let result = WorkBuddyChatItemAdapter.shared.adaptAndConvert(workBuddyEnvelope)
+            if !result.chatItemUpdates.isEmpty || !result.passthroughEvents.isEmpty {
+                return .workBuddyChatItems(result)
+            }
+            return .workBuddySkipped(eventName: workBuddyEnvelope.hookEventName)
+        }
+
+        // MiniMax Code is Claude-compatible too, so it is identified by its
+        // bridge origin. Decoded after Trae/WorkBuddy and before Cursor.
+        if let minimaxEnvelope = try? JSONDecoder().decode(MiniMaxHookEnvelope.self, from: data),
+           minimaxEnvelope.isMiniMaxPayload {
+            let result = MiniMaxChatItemAdapter.shared.adaptAndConvert(minimaxEnvelope)
+            if !result.chatItemUpdates.isEmpty || !result.passthroughEvents.isEmpty {
+                return .minimaxChatItems(result)
+            }
+            return .minimaxSkipped(eventName: minimaxEnvelope.hookEventName)
         }
 
         if let cursorEnvelope = try? JSONDecoder().decode(CursorHookEnvelope.self, from: data),
@@ -622,6 +732,8 @@ class HookSocketServer {
             pendingPermissions[toolUseId] = pending
             permissionsLock.unlock()
 
+            answerRouteChangeHandler?(event.sessionId, toolUseId, true)
+
             eventHandler?(updatedEvent)
             return
         } else {
@@ -650,15 +762,19 @@ class HookSocketServer {
         }
         permissionsLock.unlock()
 
+        answerRouteChangeHandler?(pending.sessionId, toolUseId, false)
+
         let response = HookResponse(decision: decision, reason: reason)
         guard let data = try? JSONEncoder().encode(response) else {
             close(pending.clientSocket)
+            permissionFailureHandler?(pending.sessionId, toolUseId)
             return
         }
 
         let age = Date().timeIntervalSince(pending.receivedAt)
         logger.notice("Sending response: \(decision) for \(pending.sessionId.prefix(8)) tool:\(toolUseId.prefix(12)) (age: \(String(format: "%.1f", age))s)")
 
+        var writeSuccess = false
         data.withUnsafeBytes { bytes in
             guard let baseAddress = bytes.baseAddress else {
                 logger.error("Failed to get data buffer address")
@@ -669,10 +785,15 @@ class HookSocketServer {
                 logger.error("Write failed with errno: \(errno)")
             } else {
                 logger.debug("Write succeeded: \(result) bytes")
+                writeSuccess = true
             }
         }
 
         close(pending.clientSocket)
+
+        if !writeSuccess {
+            permissionFailureHandler?(pending.sessionId, toolUseId)
+        }
     }
 
     private func sendPermissionResponseBySession(sessionId: String, decision: String, reason: String?) {
@@ -690,6 +811,8 @@ class HookSocketServer {
 
         pendingPermissions.removeValue(forKey: pending.toolUseId)
         permissionsLock.unlock()
+
+        answerRouteChangeHandler?(sessionId, pending.toolUseId, false)
 
         let response = HookResponse(decision: decision, reason: reason)
         guard let data = try? JSONEncoder().encode(response) else {

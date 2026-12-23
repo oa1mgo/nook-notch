@@ -59,12 +59,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // assumeIsolated is safe here (QuestionReplyProviderRegistry.shared
         // is @MainActor-isolated).
         MainActor.assumeIsolated {
-            let reg = QuestionReplyProviderRegistry.shared
-            reg.register(OpencodeQuestionReplyProvider())
-            reg.register(TerminalFallbackProvider(provider: .claude))
-            reg.register(TerminalFallbackProvider(provider: .codex))
-            reg.register(TerminalFallbackProvider(provider: .cursor))
-            reg.register(TerminalFallbackProvider(provider: .antigravity))
+            QuestionReplyProviderRegistry.shared.register(OpencodeQuestionReplyProvider())
         }
 
         // Start the on-disk debug log mirror as early as possible so
@@ -111,6 +106,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if AppSettings.opencodeHooksEnabled { OpencodeHookInstaller.installIfNeeded() }
             if AppSettings.cursorHooksEnabled { CursorHookInstaller.installIfNeeded() }
             if AppSettings.antigravityHooksEnabled { AntigravityHookInstaller.installIfNeeded() }
+            if AppSettings.traeHooksEnabled { TraeHookInstaller.installIfNeeded() }
+            if AppSettings.workBuddyHooksEnabled { WorkBuddyHookInstaller.installIfNeeded() }
+            if AppSettings.minimaxHooksEnabled { MiniMaxHookInstaller.installIfNeeded() }
         }
         NSApplication.shared.setActivationPolicy(.accessory)
 

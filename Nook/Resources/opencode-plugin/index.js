@@ -44,20 +44,24 @@ function logSendFailure(payload, err) {
 
 /// Send a payload to Nook's Unix socket.
 /// Failures never crash the plugin; they are logged (throttled) via logSendFailure.
+/// Resolves to whether the socket accepted the payload, so callers can retry
+/// state that must not be declared optimistically.
 function send(payload) {
   return new Promise((resolve) => {
+    let connected = false;
     try {
       const socket = new net.Socket();
       socket.connect(SOCKET_PATH, () => {
+        connected = true;
         socket.end(JSON.stringify(payload) + "\n");
       });
       socket.on("error", (err) => {
         logSendFailure(payload, err);
-        resolve();
+        resolve(false);
       });
-      socket.on("close", () => resolve());
+      socket.on("close", () => resolve(connected));
     } catch {
-      resolve();
+      resolve(false);
     }
   });
 }
@@ -185,12 +189,17 @@ async function handleCommand(rawLine, input) {
   }
 }
 
-/// OpenCode server plugin entry point.
+const PLUGIN_VERSION = "1.6.0";
+
+/// OpenCode 1.x plugin entry point.
 /// opencode calls `server(input, options)` directly with the plugin input
 /// (including `client`). We capture `input` in the closure so the command
 /// socket handler can use it later for permission replies.
-  const PLUGIN_VERSION = "1.5.2";
-export default function server(input) {
+///
+/// The module's default export is a dual-form definition object
+/// (`{ id, setup, server }`): 1.x calls the `server` property, 2.x calls
+/// `setup(ctx)` (see the 2.x section at the bottom of this file).
+function v1Server(input) {
   logDebug(`nook plugin v${PLUGIN_VERSION} loaded serverUrl=${input?.serverUrl?.toString() ?? "undefined"} argv=${JSON.stringify(process.argv ?? [])}`);
   // Start listening for commands from Nook as soon as the plugin loads.
   startCommandServer(input);
@@ -386,3 +395,958 @@ export default function server(input) {
     },
   };
 }
+
+// ============================================================================
+// opencode 2.x compatibility layer
+// ============================================================================
+//
+// opencode 2.x loads a default definition object `{ id, setup(ctx) }` and
+// renamed its event vocabulary wholesale. This section translates the 2.x
+// vocabulary back into the 1.x event surface Nook already consumes, and emits
+// four compat events for what 1.x cannot express (capabilities,
+// execution.failed, execution.interrupted, sessionRemoved).
+//
+// Contract: docs/specs/2026-06-17-opencode-v1.17-compatibility-matrix.md §4.1.
+//
+// Shared-service note (§4.5 #6): one service process hosts several locations,
+// loads one module instance per location, and broadcasts every bus event to
+// every subscription. Process-level coordination (the command socket, the
+// session→directory map, caches, dedupe) therefore lives on globalThis rather
+// than in module scope.
+
+const V2_HEARTBEAT_INTERVAL_MS = 30000;
+const V2_HEARTBEAT_MIN_GAP_MS = 30000;
+const V2_SEEN_EVENT_TTL_MS = 5 * 60 * 1000;
+const V2_SEEN_EVENT_MAX = 4000;
+const V2_REGISTRY_KEY = "__nookOpencodeV2Registry__";
+
+const V2_TOOL_ALIASES = { shell: "bash", subagent: "task" };
+
+/// 2.x tool name → 1.x tool name. Missing names fall back to "tool".
+function normalizeToolName(name) {
+  if (typeof name !== "string" || name.length === 0) return "tool";
+  return V2_TOOL_ALIASES[name] ?? name;
+}
+
+function v2Registry() {
+  if (!globalThis[V2_REGISTRY_KEY]) {
+    globalThis[V2_REGISTRY_KEY] = {
+      contexts: new Map(),           // directory -> ctx (latest setup for that dir)
+      sessionDir: new Map(),         // sessionID -> directory
+      activeSessions: new Set(),     // sessionID with a live execution
+      lastBusyAt: new Map(),         // sessionID -> ms of last session.status busy
+      capabilitiesSent: new Set(),   // sessionID
+      nookSocketIno: undefined,      // inode of /tmp/nook.sock when last seen
+      toolInputs: new Map(),         // `${sessionID}:${toolID}` -> {name, inputText}
+      formFields: new Map(),         // formID -> fields[]
+      permissionSessions: new Map(), // requestID -> sessionID
+      heartbeats: new Map(),         // sessionID -> timer
+      seenEventIds: new Map(),       // bus event id -> ms
+      ignoredLogged: new Set(),      // event types already debug-logged once
+      commandServer: null,
+    };
+  }
+  return globalThis[V2_REGISTRY_KEY];
+}
+
+function v2Common(sessionId, cwd) {
+  return { sessionID: sessionId, cwd, pid: INSTANCE_PID };
+}
+
+/// True when both paths refer to the same directory (macOS `/tmp` vs
+/// `/private/tmp` aliases resolve via realpath).
+function v2SameDir(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  try {
+    return fs.realpathSync(a) === fs.realpathSync(b);
+  } catch {
+    return false;
+  }
+}
+
+/// Split a 2.x bus event into { type, payload, data }.
+///
+/// The subscribe stream has carried both an envelope with `properties` and a
+/// flat `{ type, location, data }` shape across 2.x releases — accept both.
+function v2EventParts(ev) {
+  const type = (typeof ev?.type === "string" && ev.type) || ev?.payload?.type || "";
+  const payload = ev && typeof ev.properties === "object" && ev.properties !== null
+    ? ev.properties
+    : ev && typeof ev.payload === "object" && ev.payload !== null
+      ? ev.payload
+      : ev && typeof ev === "object"
+        ? ev
+        : {};
+  const data = payload && typeof payload.data === "object" && payload.data !== null ? payload.data : {};
+  return { type, payload, data };
+}
+
+function v2PruneSeen(reg, now) {
+  if (reg.seenEventIds.size <= V2_SEEN_EVENT_MAX) {
+    for (const [id, ts] of reg.seenEventIds) {
+      if (now - ts > V2_SEEN_EVENT_TTL_MS) reg.seenEventIds.delete(id);
+      else break;
+    }
+  } else {
+    for (const [id, ts] of reg.seenEventIds) {
+      if (reg.seenEventIds.size <= V2_SEEN_EVENT_MAX) break;
+      if (now - ts > V2_SEEN_EVENT_TTL_MS || reg.seenEventIds.size > V2_SEEN_EVENT_MAX) {
+        reg.seenEventIds.delete(id);
+      }
+    }
+  }
+}
+
+/// Forget every capability declaration when Nook itself restarts.
+///
+/// Nook unlinks and rebinds /tmp/nook.sock on launch, so the socket inode
+/// changes across a restart while our process keeps running. Without this the
+/// process-lifetime `capabilitiesSent` flag would leave re-registered sessions
+/// on the 1.x path (input disabled for commandSocketOnly sessions).
+function v2ForgetCapabilitiesIfNookRestarted() {
+  const reg = v2Registry();
+  try {
+    const ino = fs.statSync(SOCKET_PATH).ino;
+    if (reg.nookSocketIno === undefined) {
+      reg.nookSocketIno = ino;
+    } else if (reg.nookSocketIno !== ino) {
+      reg.nookSocketIno = ino;
+      reg.capabilitiesSent.clear();
+    }
+  } catch {
+    // Socket missing: Nook is down. Keep the state and let send() fail, so the
+    // next successful delivery re-announces.
+  }
+}
+
+/// Send synthesized 1.x/compat payloads for a 2.x session.
+///
+/// The first compatible event of a session is always preceded by
+/// `opencode.capabilities` in the same sequential send chain (§4.1). The
+/// declaration is only recorded once the socket accepted it, so a failed
+/// delivery is retried on the next event instead of being lost.
+async function emitV2(ctx, sessionId, cwd, items) {
+  if (!sessionId || !Array.isArray(items) || items.length === 0) return;
+  const reg = v2Registry();
+  if (cwd) reg.sessionDir.set(sessionId, cwd);
+  v2ForgetCapabilitiesIfNookRestarted();
+  if (!reg.capabilitiesSent.has(sessionId)) {
+    const formReply = typeof ctx?.session?.form?.reply === "function";
+    const delivered = await send({
+      origin: "opencode",
+      type: "opencode.capabilities",
+      properties: {
+        sessionID: sessionId,
+        cwd,
+        pid: INSTANCE_PID,
+        protocol: 2,
+        commandSocketOnly: true,
+        formReply,
+      },
+    });
+    if (delivered) reg.capabilitiesSent.add(sessionId);
+  }
+  for (const item of items) {
+    await send({ origin: "opencode", type: item.type, properties: item.properties });
+  }
+}
+
+async function v2SendBusy(ctx, sessionId, cwd) {
+  const reg = v2Registry();
+  reg.lastBusyAt.set(sessionId, Date.now());
+  await emitV2(ctx, sessionId, cwd, [
+    { type: "session.status", properties: { ...v2Common(sessionId, cwd), status: { type: "busy" } } },
+  ]);
+}
+
+/// Refresh liveness at most once per heartbeat gap.
+async function v2MaybeHeartbeat(ctx, sessionId, cwd) {
+  const reg = v2Registry();
+  const last = reg.lastBusyAt.get(sessionId) ?? 0;
+  if (Date.now() - last < V2_HEARTBEAT_MIN_GAP_MS) return;
+  await v2SendBusy(ctx, sessionId, cwd);
+}
+
+function v2StopHeartbeat(reg, sessionId) {
+  const timer = reg.heartbeats.get(sessionId);
+  if (timer) {
+    clearInterval(timer);
+    reg.heartbeats.delete(sessionId);
+  }
+}
+
+/// 30s busy heartbeat for long retry / compaction windows, so the 90s quiet
+/// expiry in SessionStore never reaps a live turn.
+function v2StartHeartbeat(ctx, sessionId, cwd, stopAtMs) {
+  const reg = v2Registry();
+  v2StopHeartbeat(reg, sessionId);
+  const timer = setInterval(() => {
+    if (stopAtMs && Date.now() >= stopAtMs) {
+      v2StopHeartbeat(reg, sessionId);
+      return;
+    }
+    v2SendBusy(ctx, sessionId, cwd).catch(() => {});
+  }, V2_HEARTBEAT_INTERVAL_MS);
+  if (typeof timer.unref === "function") timer.unref();
+  reg.heartbeats.set(sessionId, timer);
+}
+
+function v2ForgetSession(reg, sessionId) {
+  v2StopHeartbeat(reg, sessionId);
+  reg.activeSessions.delete(sessionId);
+  reg.sessionDir.delete(sessionId);
+  reg.lastBusyAt.delete(sessionId);
+  reg.capabilitiesSent.delete(sessionId);
+  const prefix = `${sessionId}:`;
+  for (const key of [...reg.toolInputs.keys()]) {
+    if (key.startsWith(prefix)) reg.toolInputs.delete(key);
+  }
+}
+
+/// The question tool only maps `string` / `multiselect` fields (§4.1.1).
+function v2QuestionFields(fields) {
+  if (!Array.isArray(fields)) return [];
+  return fields.filter((f) => f && (f.type === "string" || f.type === "multiselect"));
+}
+
+function v2CachedInput(reg, sessionId, toolId) {
+  const cached = reg.toolInputs.get(`${sessionId}:${toolId}`) ?? {};
+  let input = {};
+  if (typeof cached.inputText === "string" && cached.inputText.length > 0) {
+    try {
+      const parsed = JSON.parse(cached.inputText);
+      if (parsed && typeof parsed === "object") input = parsed;
+    } catch {
+      logDebug(`v2 tool input JSON parse failed session=${sessionId} tool=${toolId}`);
+    }
+  }
+  return { cached, input };
+}
+
+// ----------------------------------------------------------------------------
+// Event translation (§4.1)
+// ----------------------------------------------------------------------------
+
+async function handle2xEvent(ctx, ev) {
+  const reg = v2Registry();
+  const { type, payload, data } = v2EventParts(ev);
+  if (!type) return;
+
+  const form = data.form && typeof data.form === "object" ? data.form : null;
+  const sessionId = (typeof data.sessionID === "string" && data.sessionID)
+    || (form && typeof form.sessionID === "string" && form.sessionID ? form.sessionID : null)
+    || null;
+
+  const eventDir = (payload?.location && payload.location.directory)
+    || (data.location && data.location.directory)
+    || (form && form.location && form.location.directory)
+    || null;
+  const ownDir = ctx?.location?.directory ?? null;
+  const sessionDir = sessionId ? (reg.sessionDir.get(sessionId) ?? null) : null;
+  const targetDir = eventDir ?? sessionDir;
+
+  // Cross-location broadcast: every subscription in the shared service sees
+  // every event, but only the instance owning the event's directory (or the
+  // session's cached directory when the event header has no location)
+  // translates it. This MUST run before the replay guard below: marking the
+  // id seen from a non-owner subscription would make the real owner later
+  // drop the event as a duplicate.
+  if (ownDir && targetDir && !v2SameDir(ownDir, targetDir)) return;
+
+  // Replay guard — a reconnect may replay events we already forwarded.
+  // When ownership cannot be resolved (no location and session unseen), the
+  // first subscription to see the event wins and forwards it once.
+  const eventId = payload?.id ?? ev?.id ?? null;
+  if (eventId) {
+    const now = Date.now();
+    v2PruneSeen(reg, now);
+    if (reg.seenEventIds.has(eventId)) {
+      logDebug(`v2 skip duplicate event id=${eventId} type=${type}`);
+      return;
+    }
+    reg.seenEventIds.set(eventId, now);
+  }
+
+  const cwd = targetDir ?? ownDir ?? process.cwd();
+  if (sessionId && cwd) reg.sessionDir.set(sessionId, cwd);
+
+  const common = () => v2Common(sessionId, cwd);
+  const emit = (items) => emitV2(ctx, sessionId, cwd, items);
+
+  switch (type) {
+    case "session.created": {
+      if (!sessionId) return;
+      const info = { directory: eventDir ?? cwd };
+      if (data.parentID) info.parentID = data.parentID;
+      if (data.title) info.title = data.title;
+      await emit([{ type: "session.created", properties: { ...common(), info } }]);
+      return;
+    }
+
+    case "session.renamed": {
+      if (!sessionId) return;
+      await emit([{
+        type: "session.updated",
+        properties: { ...common(), info: { directory: eventDir ?? cwd, title: data.title ?? "" } },
+      }]);
+      return;
+    }
+
+    case "session.inbox.enqueued": {
+      if (!sessionId) return;
+      const item = data.item;
+      if (!item || item.type !== "user") return;
+      const inboxId = data.inboxID;
+      if (!inboxId) return;
+      const text = item.payload?.text ?? "";
+      const items = [
+        { type: "message.updated", properties: { ...common(), info: { id: inboxId, role: "user" } } },
+        { type: "message.part.updated", properties: { ...common(), part: { type: "text", messageID: inboxId, text } } },
+      ];
+      const files = Array.isArray(item.payload?.files) ? item.payload.files : [];
+      for (const f of files) {
+        if (f && typeof f.mime === "string" && f.mime.startsWith("image/") && typeof f.data === "string") {
+          items.push({
+            type: "message.part.updated",
+            properties: {
+              ...common(),
+              part: { type: "file", url: `data:${f.mime};base64,${f.data}`, messageID: inboxId },
+            },
+          });
+        } else {
+          logDebug(`v2 attachment skipped (not an image data URI) session=${sessionId} mime=${f?.mime ?? "?"} name=${f?.name ?? "?"}`);
+        }
+      }
+      await emit(items);
+      return;
+    }
+
+    case "session.execution.started": {
+      if (!sessionId) return;
+      reg.activeSessions.add(sessionId);
+      v2StopHeartbeat(reg, sessionId);
+      await v2SendBusy(ctx, sessionId, cwd);
+      return;
+    }
+
+    case "session.step.started":
+    case "session.step.first-token":
+    case "session.step.streamed": {
+      // Liveness only — synthesizing a step-start part would make the adapter
+      // emit duplicate processingStarted events.
+      if (!sessionId) return;
+      await v2MaybeHeartbeat(ctx, sessionId, cwd);
+      return;
+    }
+
+    case "session.retry.scheduled": {
+      if (!sessionId) return;
+      const attempt = typeof data.attempt === "number" ? data.attempt : 0;
+      await emit([{ type: "session.status", properties: { ...common(), status: { type: "retry", attempt } } }]);
+      reg.lastBusyAt.set(sessionId, Date.now());
+      const stopAt = typeof data.at === "number" ? data.at : undefined;
+      v2StartHeartbeat(ctx, sessionId, cwd, stopAt);
+      return;
+    }
+
+    case "session.compaction.started": {
+      if (!sessionId) return;
+      await v2SendBusy(ctx, sessionId, cwd);
+      v2StartHeartbeat(ctx, sessionId, cwd);
+      return;
+    }
+
+    case "session.compaction.ended":
+    case "session.compaction.failed": {
+      if (!sessionId) return;
+      v2StopHeartbeat(reg, sessionId);
+      if (type === "session.compaction.failed") {
+        logDebug(`v2 compaction failed session=${sessionId} error=${JSON.stringify(data.error ?? {})}`);
+      }
+      await v2SendBusy(ctx, sessionId, cwd);
+      return;
+    }
+
+    case "session.step.ended": {
+      if (!sessionId) return;
+      const messageId = data.assistantMessageID;
+      if (!messageId) return;
+      await emit([{
+        type: "message.updated",
+        properties: {
+          ...common(),
+          messageID: messageId,
+          // finish=stop is the only value that flushes the adapter's text /
+          // reasoning buffers; the adapter itself filters on it.
+          info: { id: messageId, role: "assistant", finish: data.finish ?? "" },
+        },
+      }]);
+      return;
+    }
+
+    case "session.text.started":
+    case "session.text.ended": {
+      if (!sessionId) return;
+      const messageId = data.assistantMessageID;
+      if (!messageId) return;
+      const part = { type: "text", messageID: messageId, text: typeof data.text === "string" ? data.text : "" };
+      if (typeof data.ordinal === "number") part.index = data.ordinal;
+      await emit([{ type: "message.part.updated", properties: { ...common(), part } }]);
+      return;
+    }
+
+    case "session.text.delta": {
+      if (!sessionId) return;
+      const messageId = data.assistantMessageID;
+      const delta = typeof data.delta === "string" ? data.delta : "";
+      if (!messageId || !delta) return;
+      await emit([{
+        type: "message.part.delta",
+        properties: { ...common(), messageID: messageId, field: "text", delta },
+      }]);
+      return;
+    }
+
+    case "session.reasoning.started":
+    case "session.reasoning.ended": {
+      if (!sessionId) return;
+      const messageId = data.assistantMessageID;
+      if (!messageId) return;
+      const part = { type: "reasoning", messageID: messageId, text: typeof data.text === "string" ? data.text : "" };
+      if (typeof data.ordinal === "number") part.index = data.ordinal;
+      await emit([{ type: "message.part.updated", properties: { ...common(), part } }]);
+      return;
+    }
+
+    case "session.reasoning.delta": {
+      if (!sessionId) return;
+      const messageId = data.assistantMessageID;
+      const delta = typeof data.delta === "string" ? data.delta : "";
+      if (!messageId || !delta) return;
+      await emit([{
+        type: "message.part.delta",
+        properties: { ...common(), messageID: messageId, field: "reasoning", delta },
+      }]);
+      return;
+    }
+
+    case "session.tool.input.started":
+    case "session.tool.input.delta":
+    case "session.tool.input.ended": {
+      if (!sessionId || !data.id) return;
+      const key = `${sessionId}:${data.id}`;
+      const existing = reg.toolInputs.get(key) ?? {};
+      const next = { ...existing };
+      if (type === "session.tool.input.started") {
+        if (typeof data.name === "string" && data.name) next.name = data.name;
+      } else if (type === "session.tool.input.delta") {
+        const piece = typeof data.delta === "string" ? data.delta : (typeof data.text === "string" ? data.text : "");
+        next.inputText = (existing.inputText ?? "") + piece;
+      } else if (typeof data.text === "string") {
+        next.inputText = data.text;
+      }
+      reg.toolInputs.set(key, next);
+      await v2MaybeHeartbeat(ctx, sessionId, cwd);
+      return;
+    }
+
+    case "session.tool.called": {
+      if (!sessionId || !data.id) return;
+      const { cached, input: cachedInput } = v2CachedInput(reg, sessionId, data.id);
+      const toolName = normalizeToolName(cached.name);
+      let input = data.input;
+      if (!input || typeof input !== "object") input = cachedInput;
+      const part = {
+        type: "tool",
+        messageID: data.assistantMessageID,
+        callID: data.id,
+        tool: toolName,
+        state: { status: "running", input: input && typeof input === "object" ? input : {} },
+      };
+      await emit([{ type: "message.part.updated", properties: { ...common(), part } }]);
+      return;
+    }
+
+    case "session.tool.success": {
+      if (!sessionId || !data.id) return;
+      const { cached, input } = v2CachedInput(reg, sessionId, data.id);
+      const toolName = normalizeToolName(cached.name);
+      const pieces = [];
+      const content = Array.isArray(data.content) ? data.content : [];
+      for (const c of content) {
+        if (!c) continue;
+        if (c.type === "text" && typeof c.text === "string") {
+          pieces.push(c.text);
+        } else if (c.type === "file") {
+          const label = [c.name, c.url, c.path].find((v) => typeof v === "string" && v.length > 0);
+          if (label) pieces.push(label);
+          else logDebug(`v2 tool success file content skipped session=${sessionId} callID=${data.id}`);
+        } else {
+          logDebug(`v2 tool success content skipped type=${c.type ?? "?"} session=${sessionId} callID=${data.id}`);
+        }
+      }
+      const part = {
+        type: "tool",
+        messageID: data.assistantMessageID,
+        callID: data.id,
+        tool: toolName,
+        state: {
+          status: "completed",
+          input,
+          output: pieces.join("\n"),
+          ...(data.metadata && typeof data.metadata === "object" ? { metadata: data.metadata } : {}),
+        },
+      };
+      reg.toolInputs.delete(`${sessionId}:${data.id}`);
+      await emit([{ type: "message.part.updated", properties: { ...common(), part } }]);
+      return;
+    }
+
+    case "session.tool.failed": {
+      if (!sessionId || !data.id) return;
+      const { cached, input } = v2CachedInput(reg, sessionId, data.id);
+      const toolName = normalizeToolName(cached.name);
+      const err = data.error && typeof data.error === "object" ? data.error : {};
+      const message = typeof err.message === "string"
+        ? err.message
+        : (typeof data.error === "string" ? data.error : "tool failed");
+      if (err.type) {
+        logDebug(`v2 tool.failed session=${sessionId} callID=${data.id} type=${err.type}`);
+      }
+      const part = {
+        type: "tool",
+        messageID: data.assistantMessageID,
+        callID: data.id,
+        tool: toolName,
+        state: { status: "error", input, error: message },
+      };
+      reg.toolInputs.delete(`${sessionId}:${data.id}`);
+      await emit([{ type: "message.part.updated", properties: { ...common(), part } }]);
+      return;
+    }
+
+    case "session.tool.progress":
+    case "session.tool.durable":
+    case "session.compaction.delta":
+    case "session.shell.created":
+    case "session.shell.exited": {
+      // Liveness only — never touch chat items.
+      if (!sessionId) return;
+      await v2MaybeHeartbeat(ctx, sessionId, cwd);
+      return;
+    }
+
+    case "session.step.failed": {
+      // A failed step does not end the session — it may be retried or
+      // superseded by a later execution terminal event.
+      if (!sessionId) return;
+      logDebug(`v2 step.failed session=${sessionId} error=${JSON.stringify(data.error ?? {})}`);
+      await v2SendBusy(ctx, sessionId, cwd);
+      return;
+    }
+
+    case "permission.asked": {
+      if (!sessionId) return;
+      const requestId = data.id;
+      if (!requestId) return;
+      const action = typeof data.action === "string" ? data.action : "";
+      const resources = Array.isArray(data.resources) ? data.resources : [];
+      const metadata = data.metadata && typeof data.metadata === "object"
+        ? data.metadata
+        : (action === "shell" ? { command: resources[0] ?? "" } : {});
+      const props = {
+        ...common(),
+        id: requestId,
+        permission: normalizeToolName(action),
+        patterns: resources,
+        always: Array.isArray(data.save) ? data.save : [],
+        metadata,
+      };
+      if (data.source && data.source.id) props.tool = { callID: data.source.id };
+      reg.permissionSessions.set(requestId, sessionId);
+      await emit([{ type: "permission.asked", properties: props }]);
+      return;
+    }
+
+    case "permission.replied": {
+      if (!sessionId) return;
+      const requestId = data.requestID ?? data.requestId;
+      const reply = data.reply;
+      if (!requestId || !reply) return;
+      reg.permissionSessions.delete(requestId);
+      await emit([{ type: "permission.replied", properties: { ...common(), requestID: requestId, reply } }]);
+      return;
+    }
+
+    case "form.created": {
+      if (!sessionId || !form) return;
+      const kind = form.metadata?.kind;
+      if (kind !== "question") {
+        logDebug(`v2 form.created ignored kind=${kind ?? "-"} session=${sessionId}`);
+        return;
+      }
+      const formId = form.id;
+      const fields = Array.isArray(form.fields) ? form.fields : [];
+      if (!formId) return;
+      reg.formFields.set(formId, fields);
+      const questions = v2QuestionFields(fields).map((f) => ({
+        question: f.description || f.title || f.key || "",
+        header: f.title ?? "",
+        multiple: f.type === "multiselect",
+        custom: f.custom === true,
+        options: (Array.isArray(f.options) ? f.options : []).map((o) => ({
+          label: o.label ?? o.value ?? "",
+          description: o.description ?? "",
+        })),
+      }));
+      if (questions.length === 0) {
+        logDebug(`v2 form.created no renderable question fields session=${sessionId} form=${formId}`);
+        return;
+      }
+      await emit([{
+        type: "question.asked",
+        properties: {
+          ...common(),
+          id: formId,
+          tool: {
+            messageID: form.metadata?.tool?.messageID ?? "",
+            callID: form.metadata?.tool?.id ?? "",
+          },
+          questions,
+        },
+      }]);
+      return;
+    }
+
+    case "form.replied": {
+      if (!sessionId) return;
+      if (data.id) reg.formFields.delete(data.id);
+      await emit([{ type: "question.replied", properties: { ...common(), id: data.id ?? "" } }]);
+      return;
+    }
+
+    case "form.cancelled": {
+      if (!sessionId) return;
+      if (data.id) reg.formFields.delete(data.id);
+      await emit([{ type: "question.rejected", properties: { ...common(), id: data.id ?? "" } }]);
+      return;
+    }
+
+    case "session.execution.succeeded": {
+      if (!sessionId) return;
+      reg.activeSessions.delete(sessionId);
+      v2StopHeartbeat(reg, sessionId);
+      // Keep the 1.x dual end signal; the store's wasActive latch dedupes.
+      await emit([
+        { type: "session.status", properties: { ...common(), status: { type: "idle" } } },
+        { type: "session.idle", properties: common() },
+      ]);
+      return;
+    }
+
+    case "session.execution.failed": {
+      if (!sessionId) return;
+      reg.activeSessions.delete(sessionId);
+      v2StopHeartbeat(reg, sessionId);
+      const error = data.error && typeof data.error === "object" ? data.error : {};
+      await emit([{ type: "opencode.execution.failed", properties: { ...common(), error } }]);
+      return;
+    }
+
+    case "session.execution.interrupted": {
+      if (!sessionId) return;
+      reg.activeSessions.delete(sessionId);
+      v2StopHeartbeat(reg, sessionId);
+      const reason = typeof data.reason === "string" && data.reason ? data.reason : "user";
+      await emit([{ type: "opencode.execution.interrupted", properties: { ...common(), reason } }]);
+      return;
+    }
+
+    case "session.deleted": {
+      if (!sessionId) return;
+      v2StopHeartbeat(reg, sessionId);
+      const wasActive = reg.activeSessions.delete(sessionId);
+      const items = [];
+      if (wasActive) {
+        items.push({ type: "opencode.execution.interrupted", properties: { ...common(), reason: "shutdown" } });
+      }
+      items.push({ type: "opencode.sessionRemoved", properties: { ...common(), reason: "deleted" } });
+      await emit(items);
+      v2ForgetSession(reg, sessionId);
+      return;
+    }
+
+    case "location.shutdown": {
+      // Decision B: never emit sessionRemoved here. Every known session for
+      // this cwd gets interrupted{reason:"shutdown"}; the store interrupts an
+      // active turn and moves the session to the disconnected phase, keeping
+      // the row and its history. Other locations in a shared service stay put.
+      const dir = eventDir ?? cwd;
+      const known = [];
+      for (const [sid, d] of reg.sessionDir.entries()) {
+        if (v2SameDir(d, dir)) known.push(sid);
+      }
+      logDebug(`v2 location.shutdown dir=${dir} sessions=${known.length}`);
+      for (const sid of known) {
+        v2StopHeartbeat(reg, sid);
+        reg.activeSessions.delete(sid);
+        await emitV2(ctx, sid, dir, [
+          { type: "opencode.execution.interrupted", properties: { ...v2Common(sid, dir), reason: "shutdown" } },
+        ]);
+        // Drop the per-session caches: a daemon restart will re-declare the
+        // session (and its capabilities) on the next compatible event, and a
+        // later shutdown must not re-interrupt sessions that are already gone.
+        v2ForgetSession(reg, sid);
+      }
+      return;
+    }
+
+    default: {
+      if (!reg.ignoredLogged.has(type)) {
+        reg.ignoredLogged.add(type);
+        logDebug(`v2 event ignored type=${type}`);
+      }
+      return;
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Command socket (2.x) — process-level, routed by directory + sessionID
+// ----------------------------------------------------------------------------
+
+function v2EnsureCommandServer(reg) {
+  if (reg.commandServer) return;
+  try { fs.unlinkSync(COMMAND_SOCKET_PATH); } catch {}
+
+  const server = net.createServer((socket) => {
+    let buffer = "";
+    socket.on("data", (chunk) => { buffer += chunk.toString(); });
+    socket.on("end", () => { handleV2Command(buffer, reg).catch((err) => logDebug(`v2 handleCommand error: ${err?.message || err}`)); });
+    socket.on("error", () => {});
+  });
+  server.on("error", (err) => logDebug(`v2 command server error: ${err.message}`));
+  server.listen(COMMAND_SOCKET_PATH, () => {
+    logDebug(`v2 command server listening on ${COMMAND_SOCKET_PATH}`);
+  });
+  reg.commandServer = server;
+  process.once("exit", () => {
+    try { fs.unlinkSync(COMMAND_SOCKET_PATH); } catch {}
+  });
+}
+
+/// Resolve the ctx that owns a command: explicit directory first, then the
+/// session→directory map, then (only when unambiguous) the single context.
+/// macOS `/tmp` vs `/private/tmp` aliases are matched via realpath.
+function v2PickCtx(reg, directory, sessionId) {
+  let dir = directory || null;
+  if (!dir && sessionId) dir = reg.sessionDir.get(sessionId) ?? null;
+  if (dir) {
+    if (reg.contexts.has(dir)) return reg.contexts.get(dir);
+    let real = null;
+    try { real = fs.realpathSync(dir); } catch {}
+    if (real) {
+      for (const [d, c] of reg.contexts.entries()) {
+        if (d === real) return c;
+        try { if (fs.realpathSync(d) === real) return c; } catch {}
+      }
+    }
+  }
+  if (reg.contexts.size === 1) return reg.contexts.values().next().value;
+  return null;
+}
+
+async function handleV2Command(rawLine, reg) {
+  let cmd;
+  try {
+    cmd = JSON.parse(rawLine);
+  } catch (err) {
+    logDebug(`v2 handleCommand parse error: ${err.message}`);
+    return;
+  }
+  logDebug(`v2 handleCommand cmd=${JSON.stringify(cmd)}`);
+
+  if (cmd.cmd === "permission.reply") {
+    const requestId = cmd.requestId;
+    const reply = cmd.reply; // "once" | "always" | "reject"
+    if (!requestId || !reply) {
+      logDebug("v2 permission.reply missing requestId or reply");
+      return;
+    }
+    // Old Nook clients may omit sessionId: the cached (requestId → sessionID)
+    // entry is allowed as a one-shot fallback; never guess a session.
+    const sessionId = cmd.sessionId || reg.permissionSessions.get(requestId) || null;
+    if (!sessionId) {
+      logDebug(`v2 permission.reply FAILED: no sessionId for requestId=${requestId}`);
+      return;
+    }
+    const ctx = v2PickCtx(reg, cmd.directory, sessionId);
+    if (!ctx || typeof ctx.permission?.reply !== "function") {
+      logDebug(`v2 permission.reply FAILED: ctx.permission.reply unavailable session=${sessionId}`);
+      return;
+    }
+    try {
+      const args = { sessionID: sessionId, requestID: requestId, decision: reply };
+      if (cmd.message) args.message = cmd.message;
+      await ctx.permission.reply(args);
+      logDebug(`v2 permission.reply OK requestId=${requestId} decision=${reply}`);
+    } catch (err) {
+      logDebug(`v2 permission.reply FAILED: ${err.message}\n${err.stack || ""}`);
+    }
+    return;
+  }
+
+  if (cmd.cmd === "question.reply") {
+    const requestId = cmd.requestId; // 2.x formID
+    const sessionId = cmd.sessionId;
+    const answers = cmd.answers; // string[][] — one array per question
+    if (!requestId || !sessionId || !answers) {
+      logDebug("v2 question.reply missing requestId, sessionId, or answers");
+      return;
+    }
+    const ctx = v2PickCtx(reg, cmd.directory, sessionId);
+    if (!ctx || typeof ctx.session?.form?.reply !== "function") {
+      logDebug(`v2 question.reply FAILED: ctx.session.form.reply unavailable session=${sessionId}`);
+      return;
+    }
+    const fields = v2QuestionFields(reg.formFields.get(requestId) ?? []);
+    const answer = {};
+    for (let i = 0; i < fields.length; i++) {
+      const field = fields[i];
+      const raw = Array.isArray(answers[i]) ? answers[i] : [];
+      const selected = raw.filter((v) => typeof v === "string" && v.length > 0);
+      if (selected.length === 0) {
+        // required/optional semantics are inferred (unobserved in 2.5.1):
+        // an explicitly required field must not be left out; otherwise the
+        // field key is omitted — never send "" as a stand-in answer.
+        if (field.required === true) {
+          logDebug(`v2 question.reply rejected: required field missing key=${field.key}`);
+          return;
+        }
+        continue;
+      }
+      const options = Array.isArray(field.options) ? field.options : [];
+      const mapped = [];
+      for (const value of selected) {
+        if (options.length > 0) {
+          const hit = options.find((o) => o && (o.label === value || o.value === value));
+          if (hit) {
+            mapped.push(hit.value ?? hit.label ?? value);
+            continue;
+          }
+          if (field.custom === true) {
+            mapped.push(value);
+            continue;
+          }
+          logDebug(`v2 question.reply rejected: unmatched value key=${field.key} value=${value}`);
+          return;
+        }
+        mapped.push(value);
+      }
+      answer[field.key] = field.type === "multiselect" ? mapped : mapped[0];
+    }
+    try {
+      await ctx.session.form.reply({ sessionID: sessionId, formID: requestId, answer });
+      logDebug(`v2 question.reply OK form=${requestId} keys=${Object.keys(answer).join(",")}`);
+    } catch (err) {
+      logDebug(`v2 question.reply FAILED: ${err.message}\n${err.stack || ""}`);
+    }
+    return;
+  }
+
+  if (cmd.cmd === "question.cancel") {
+    const requestId = cmd.requestId;
+    const sessionId = cmd.sessionId;
+    if (!requestId || !sessionId) {
+      logDebug("v2 question.cancel missing requestId or sessionId");
+      return;
+    }
+    const ctx = v2PickCtx(reg, cmd.directory, sessionId);
+    if (!ctx || typeof ctx.session?.form?.cancel !== "function") {
+      logDebug(`v2 question.cancel FAILED: ctx.session.form.cancel unavailable session=${sessionId}`);
+      return;
+    }
+    try {
+      const args = { sessionID: sessionId, formID: requestId };
+      if (cmd.message) args.message = cmd.message;
+      await ctx.session.form.cancel(args);
+      logDebug(`v2 question.cancel OK form=${requestId}`);
+    } catch (err) {
+      logDebug(`v2 question.cancel FAILED: ${err.message}\n${err.stack || ""}`);
+    }
+    return;
+  }
+
+  if (cmd.cmd === "session.prompt") {
+    const sessionId = cmd.sessionId;
+    const text = cmd.text;
+    if (!sessionId || typeof text !== "string") {
+      logDebug("v2 session.prompt missing sessionId or text");
+      return;
+    }
+    const ctx = v2PickCtx(reg, cmd.directory, sessionId);
+    if (!ctx || typeof ctx.session?.prompt !== "function") {
+      logDebug(`v2 session.prompt FAILED: ctx.session.prompt unavailable session=${sessionId}`);
+      return;
+    }
+    try {
+      const args = { sessionID: sessionId, text };
+      if (Array.isArray(cmd.files) && cmd.files.length > 0) args.files = cmd.files;
+      if (cmd.delivery) args.delivery = cmd.delivery;
+      await ctx.session.prompt(args);
+      logDebug(`v2 session.prompt OK session=${sessionId} chars=${text.length}`);
+    } catch (err) {
+      logDebug(`v2 session.prompt FAILED: ${err.message}\n${err.stack || ""}`);
+    }
+    return;
+  }
+
+  logDebug(`v2 handleCommand unknown cmd=${cmd.cmd}`);
+}
+
+// ----------------------------------------------------------------------------
+// 2.x plugin entry point: setup(ctx)
+// ----------------------------------------------------------------------------
+
+async function v2Setup(ctx) {
+  const reg = v2Registry();
+  const dir = ctx?.location?.directory ?? process.cwd();
+  reg.contexts.set(dir, ctx);
+  v2EnsureCommandServer(reg);
+  logDebug(`nook plugin v${PLUGIN_VERSION} setup(2.x) dir=${dir} pid=${INSTANCE_PID}`);
+
+  const controller = new AbortController();
+  if (typeof ctx?.event?.subscribe !== "function") {
+    logDebug("v2 setup: ctx.event.subscribe unavailable");
+    return () => {};
+  }
+
+  (async () => {
+    try {
+      for await (const ev of ctx.event.subscribe({ signal: controller.signal })) {
+        try {
+          await handle2xEvent(ctx, ev);
+        } catch (err) {
+          logDebug(`v2 handle event error type=${ev?.type ?? "?"}: ${err?.message || err}\n${err?.stack || ""}`);
+        }
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        logDebug(`v2 subscribe ended: ${err?.message || err}`);
+      }
+    }
+  })();
+
+  return () => {
+    controller.abort();
+    if (reg.contexts.get(dir) === ctx) reg.contexts.delete(dir);
+  };
+}
+
+// Dual-form default export: 1.x calls `server(input)`, 2.x calls `setup(ctx)`.
+export default {
+  id: "nook",
+  setup: v2Setup,
+  server: v1Server,
+};

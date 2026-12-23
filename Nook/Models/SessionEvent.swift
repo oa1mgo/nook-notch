@@ -8,6 +8,32 @@
 
 import Foundation
 
+/// How an OpenCode turn ended.
+///
+/// The 1.x event surface only had a plain "stopped" signal, which cannot
+/// express a failure or an interruption — both of which must suppress the
+/// completion notification so a failed run is never announced as done.
+enum OpencodeTurnOutcome: Sendable, Equatable, CustomStringConvertible {
+    /// The turn finished normally.
+    case completed
+    /// The turn failed. `error` carries opencode's error payload.
+    case failed(OpencodeExecutionError)
+    /// The turn was interrupted. `reason` is one of
+    /// "user" / "shutdown" / "superseded" / "inactivity".
+    case interrupted(reason: String)
+
+    var description: String {
+        switch self {
+        case .completed:
+            return "completed"
+        case .failed(let error):
+            return "failed(\(error.type): \(error.message))"
+        case .interrupted(let reason):
+            return "interrupted(\(reason))"
+        }
+    }
+}
+
 /// All events that can affect session state
 /// This is the single entry point for state mutations
 enum SessionEvent: Sendable {
@@ -15,6 +41,14 @@ enum SessionEvent: Sendable {
 
     /// A hook event was received from Claude Code
     case hookReceived(HookEvent)
+
+    /// The Claude permission socket for `toolUseId` became available (true)
+    /// or was closed/replied/failed (false).
+    ///
+    /// This is a connection-layer fact, not session state: it only tells the
+    /// UI to re-evaluate `canReplyPermission` instead of trusting a stale
+    /// snapshot. Never mutates the phase.
+    case answerRouteChanged(sessionId: String, toolUseId: String, available: Bool)
 
     /// A Codex hook-backed session was created or resumed
     case codexSessionStarted(sessionId: String, cwd: String, source: String?)
@@ -72,6 +106,30 @@ enum SessionEvent: Sendable {
     /// OpenCode stopped the current turn
     case opencodeStopped(sessionId: String, cwd: String)
 
+    /// OpenCode reported what the instance can do.
+    ///
+    /// `commandSocketOnly` means the instance exposes no HTTP server port, so
+    /// prompts must go through the command socket. It cannot be inferred from
+    /// a missing serverPort — a 1.x TUI may also lack one. `formReply` says
+    /// whether `ctx.session.form.reply` is available for answering questions.
+    ///
+    /// The plugin sends this before the first compatible event of a session,
+    /// so it may arrive before the session is registered.
+    case opencodeCapabilitiesReceived(sessionId: String, cwd: String, pid: Int?, protocolVersion: Int, commandSocketOnly: Bool, formReply: Bool)
+
+    /// An OpenCode turn ended with a failure.
+    ///
+    /// `outcome` distinguishes a normal completion from a failure and from an
+    /// interruption: a failed or interrupted turn must NOT produce a
+    /// completion notification.
+    case opencodeStoppedWithOutcome(sessionId: String, cwd: String, outcome: OpencodeTurnOutcome)
+
+    /// The OpenCode session was genuinely deleted. Under decision B this is the
+    /// only removal source — `location.shutdown` marks the session
+    /// disconnected instead of removing it.
+    case opencodeSessionRemoved(sessionId: String, cwd: String, reason: String)
+
+
     /// OpenCode is asking for user permission to run a tool. Unlike Claude/Codex
     /// where approval is sent back through the hook socket, OpenCode requires a
     /// reply via the plugin's command socket using the `requestId` carried here.
@@ -103,16 +161,52 @@ enum SessionEvent: Sendable {
     case cursorSessionEnded(sessionId: String)
 
     /// Antigravity conversation session started.
-    case antigravitySessionStarted(sessionId: String, cwd: String)
+    case antigravitySessionStarted(sessionId: String, cwd: String, pid: Int?)
 
     /// Antigravity entered a working state (invocation or tool execution).
-    case antigravityProcessingStarted(sessionId: String, cwd: String)
+    case antigravityProcessingStarted(sessionId: String, cwd: String, pid: Int?)
 
     /// Antigravity is waiting for user input (ask_question tool).
-    case antigravityWaitingForInput(sessionId: String, cwd: String)
+    case antigravityWaitingForInput(sessionId: String, cwd: String, meta: PromptMeta, pid: Int?)
 
     /// Antigravity stopped the current agent execution loop.
-    case antigravityStopped(sessionId: String, cwd: String, terminationReason: String?, error: String?)
+    case antigravityStopped(sessionId: String, cwd: String, terminationReason: String?, error: String?, pid: Int?)
+
+    /// Trae conversation session started.
+    case traeSessionStarted(sessionId: String, cwd: String)
+
+    /// Trae entered a working state (prompt submitted or tool executed).
+    case traeProcessingStarted(sessionId: String, cwd: String)
+
+    /// Trae is waiting for the user to confirm something.
+    case traeWaitingForInput(sessionId: String, cwd: String, meta: PromptMeta)
+
+    /// Trae stopped the current turn.
+    case traeStopped(sessionId: String, cwd: String, status: String?)
+
+    /// WorkBuddy conversation session started.
+    case workbuddySessionStarted(sessionId: String, cwd: String)
+
+    /// WorkBuddy entered a working state (prompt submitted or tool executed).
+    case workbuddyProcessingStarted(sessionId: String, cwd: String)
+
+    /// WorkBuddy is waiting for the user to confirm something.
+    case workbuddyWaitingForInput(sessionId: String, cwd: String, meta: PromptMeta)
+
+    /// WorkBuddy stopped the current turn.
+    case workbuddyStopped(sessionId: String, cwd: String, status: String?)
+
+    /// MiniMax Code conversation session started.
+    case minimaxSessionStarted(sessionId: String, cwd: String)
+
+    /// MiniMax Code entered a working state (prompt submitted or tool executed).
+    case minimaxProcessingStarted(sessionId: String, cwd: String)
+
+    /// MiniMax Code is waiting for the user to confirm something.
+    case minimaxWaitingForInput(sessionId: String, cwd: String, meta: PromptMeta)
+
+    /// MiniMax Code stopped the current turn (or the session ended).
+    case minimaxStopped(sessionId: String, cwd: String, status: String?)
 
     // MARK: - Unified ChatItem Updates (from provider adapters)
 
@@ -280,6 +374,30 @@ extension HookEvent {
         }
     }
 
+    /// What the current event is waiting on, if anything.
+    ///
+    /// Must be derived from the event payload rather than the resulting phase:
+    /// `waitingForInput` covers both real questions (Claude `AskUserQuestion`)
+    /// and kindless turn boundaries (`ExitPlanMode`), and provider lifecycle
+    /// events reuse it for display-only permission prompts.
+    nonisolated var promptMeta: PromptMeta? {
+        if expectsResponse, let tool {
+            let kind: PromptKind = ToolKind.classify(tool) == .askUserQuestion ? .question : .permission
+            return PromptMeta(kind: kind, toolName: tool)
+        }
+
+        // Claude surfaces `AskUserQuestion` through PreToolUse as
+        // `status: waiting_for_input`; every other waiting_for_input event
+        // (e.g. ExitPlanMode) is a plain waiting state with no prompt.
+        if status == "waiting_for_input",
+           let tool,
+           ToolKind.classify(tool) == .askUserQuestion {
+            return PromptMeta(kind: .question, toolName: tool)
+        }
+
+        return nil
+    }
+
     /// Whether this is a tool-related event
     nonisolated var isToolEvent: Bool {
         event == "PreToolUse" || event == "PostToolUse" || event == "PermissionRequest"
@@ -303,6 +421,8 @@ extension SessionEvent: CustomStringConvertible {
         switch self {
         case .hookReceived(let event):
             return "hookReceived(\(event.event), session: \(event.sessionId.prefix(8)))"
+        case .answerRouteChanged(let sessionId, let toolUseId, let available):
+            return "answerRouteChanged(session: \(sessionId.prefix(8)), tool: \(toolUseId.prefix(12)), available: \(available))"
         case .codexSessionStarted(let sessionId, _, _):
             return "codexSessionStarted(session: \(sessionId.prefix(8)))"
         case .codexPromptSubmitted(let sessionId, _, _):
@@ -337,6 +457,12 @@ extension SessionEvent: CustomStringConvertible {
             return "opencodeWaitingForUserInput(session: \(sessionId.prefix(8)))"
         case .opencodeStopped(let sessionId, _):
             return "opencodeStopped(session: \(sessionId.prefix(8)))"
+        case .opencodeCapabilitiesReceived(let sessionId, _, _, let protocolVersion, let commandSocketOnly, let formReply):
+            return "opencodeCapabilitiesReceived(session: \(sessionId.prefix(8)), protocol: \(protocolVersion), commandSocketOnly: \(commandSocketOnly), formReply: \(formReply))"
+        case .opencodeStoppedWithOutcome(let sessionId, _, let outcome):
+            return "opencodeStoppedWithOutcome(session: \(sessionId.prefix(8)), outcome: \(outcome))"
+        case .opencodeSessionRemoved(let sessionId, _, let reason):
+            return "opencodeSessionRemoved(session: \(sessionId.prefix(8)), reason: \(reason))"
         case .opencodePermissionRequested(let sessionId, _, let permission, let requestId, _, _, _, _):
             return "opencodePermissionRequested(session: \(sessionId.prefix(8)), permission: \(permission), requestId: \(requestId.prefix(12)))"
         case .opencodePermissionReplied(let sessionId, let requestId, let reply):
@@ -353,14 +479,38 @@ extension SessionEvent: CustomStringConvertible {
             return "cursorStopped(session: \(sessionId.prefix(8)), status: \(status ?? "nil"))"
         case .cursorSessionEnded(let sessionId):
             return "cursorSessionEnded(session: \(sessionId.prefix(8)))"
-        case .antigravitySessionStarted(let sessionId, _):
+        case .antigravitySessionStarted(let sessionId, _, _):
             return "antigravitySessionStarted(session: \(sessionId.prefix(8)))"
-        case .antigravityProcessingStarted(let sessionId, _):
+        case .antigravityProcessingStarted(let sessionId, _, _):
             return "antigravityProcessingStarted(session: \(sessionId.prefix(8)))"
-        case .antigravityWaitingForInput(let sessionId, _):
+        case .antigravityWaitingForInput(let sessionId, _, _, _):
             return "antigravityWaitingForInput(session: \(sessionId.prefix(8)))"
-        case .antigravityStopped(let sessionId, _, let terminationReason, _):
+        case .antigravityStopped(let sessionId, _, let terminationReason, _, _):
             return "antigravityStopped(session: \(sessionId.prefix(8)), reason: \(terminationReason ?? "nil"))"
+        case .traeSessionStarted(let sessionId, _):
+            return "traeSessionStarted(session: \(sessionId.prefix(8)))"
+        case .traeProcessingStarted(let sessionId, _):
+            return "traeProcessingStarted(session: \(sessionId.prefix(8)))"
+        case .traeWaitingForInput(let sessionId, _, _):
+            return "traeWaitingForInput(session: \(sessionId.prefix(8)))"
+        case .traeStopped(let sessionId, _, let status):
+            return "traeStopped(session: \(sessionId.prefix(8)), status: \(status ?? "nil"))"
+        case .workbuddySessionStarted(let sessionId, _):
+            return "workbuddySessionStarted(session: \(sessionId.prefix(8)))"
+        case .workbuddyProcessingStarted(let sessionId, _):
+            return "workbuddyProcessingStarted(session: \(sessionId.prefix(8)))"
+        case .workbuddyWaitingForInput(let sessionId, _, _):
+            return "workbuddyWaitingForInput(session: \(sessionId.prefix(8)))"
+        case .workbuddyStopped(let sessionId, _, let status):
+            return "workbuddyStopped(session: \(sessionId.prefix(8)), status: \(status ?? "nil"))"
+        case .minimaxSessionStarted(let sessionId, _):
+            return "minimaxSessionStarted(session: \(sessionId.prefix(8)))"
+        case .minimaxProcessingStarted(let sessionId, _):
+            return "minimaxProcessingStarted(session: \(sessionId.prefix(8)))"
+        case .minimaxWaitingForInput(let sessionId, _, _):
+            return "minimaxWaitingForInput(session: \(sessionId.prefix(8)))"
+        case .minimaxStopped(let sessionId, _, let status):
+            return "minimaxStopped(session: \(sessionId.prefix(8)), status: \(status ?? "nil"))"
         case .permissionApproved(let sessionId, let toolUseId):
             return "permissionApproved(session: \(sessionId.prefix(8)), tool: \(toolUseId.prefix(12)))"
         case .permissionDenied(let sessionId, let toolUseId, _):

@@ -139,6 +139,8 @@ enum PeekStatusResolver {
             return true
         case .idle, .waitingForInput, .ended:
             return false
+        case .disconnected:
+            return false
         }
     }
 
@@ -153,6 +155,9 @@ enum PeekStatusResolver {
         case .opencode: return 2
         case .cursor: return 3
         case .antigravity: return 4
+        case .trae: return 5
+        case .workbuddy: return 6
+        case .minimax: return 7
         }
     }
 }

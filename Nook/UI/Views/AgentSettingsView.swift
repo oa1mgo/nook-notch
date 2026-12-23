@@ -13,6 +13,9 @@ struct AgentSettingsView: View {
     @State private var opencodeHooksInstalled = false
     @State private var cursorHooksInstalled = false
     @State private var antigravityHooksInstalled = false
+    @State private var traeHooksInstalled = false
+    @State private var workBuddyHooksInstalled = false
+    @State private var minimaxHooksInstalled = false
     @State private var debugLogOn: Bool = AppSettings.debugLogEnabled
     @State private var didAppear = false
     /// Once `true`, the initial GeometryReader measurement has been
@@ -59,6 +62,9 @@ struct AgentSettingsView: View {
     private var opencodeInstalled: Bool { AgentPathsResolver.isInstalled(.opencode) }
     private var cursorInstalled: Bool { AgentPathsResolver.isInstalled(.cursor) }
     private var antigravityInstalled: Bool { AgentPathsResolver.isInstalled(.antigravity) }
+    private var traeInstalled: Bool { AgentPathsResolver.isInstalled(.trae) }
+    private var workBuddyInstalled: Bool { AgentPathsResolver.isInstalled(.workbuddy) }
+    private var minimaxInstalled: Bool { AgentPathsResolver.isInstalled(.minimax) }
 
     /// Version of the Nook OpenCode plugin installed in
     /// `~/.config/opencode/plugins/nook/package.json`. nil when the plugin
@@ -79,7 +85,10 @@ struct AgentSettingsView: View {
     // Visual order: Back, Claude main, [Claude picker × 2 if expanded],
     // [Claude hooks if installed], Codex main, [Codex hooks if installed],
     // OpenCode main, [OpenCode hooks if installed], Cursor main,
-    // [Cursor hooks if installed], Debug log.
+    // [Cursor hooks if installed], Antigravity main, [Antigravity hooks if
+    // installed], Trae main, [Trae hooks if installed], WorkBuddy main,
+    // [WorkBuddy hooks if installed], MiniMax main, [MiniMax hooks if
+    // installed], Debug log.
     private let backIndex = 0
     private let claudeMainIndex = 1
     private let claudeAutoDetectIndex = 2
@@ -129,9 +138,36 @@ struct AgentSettingsView: View {
         guard antigravityInstalled else { return nil }
         return antigravityMainIndex + 1
     }
-    private var debugLogIndex: Int {
+    private var traeMainIndex: Int {
         var idx = antigravityMainIndex + 1
         if antigravityInstalled { idx += 1 }
+        return idx
+    }
+    private var traeHooksIndex: Int? {
+        guard traeInstalled else { return nil }
+        return traeMainIndex + 1
+    }
+    private var workBuddyMainIndex: Int {
+        var idx = traeMainIndex + 1
+        if traeInstalled { idx += 1 }
+        return idx
+    }
+    private var workBuddyHooksIndex: Int? {
+        guard workBuddyInstalled else { return nil }
+        return workBuddyMainIndex + 1
+    }
+    private var minimaxMainIndex: Int {
+        var idx = workBuddyMainIndex + 1
+        if workBuddyInstalled { idx += 1 }
+        return idx
+    }
+    private var minimaxHooksIndex: Int? {
+        guard minimaxInstalled else { return nil }
+        return minimaxMainIndex + 1
+    }
+    private var debugLogIndex: Int {
+        var idx = minimaxMainIndex + 1
+        if minimaxInstalled { idx += 1 }
         return idx
     }
 
@@ -280,7 +316,7 @@ struct AgentSettingsView: View {
                 viewModel.agentsClaudeDirPickerExpanded = newExpanded
                 viewModel.agentsContentHeight = agentsContentHeight
             }
-        case codexMainIndex, opencodeMainIndex, cursorMainIndex, antigravityMainIndex:
+        case codexMainIndex, opencodeMainIndex, cursorMainIndex, antigravityMainIndex, traeMainIndex, workBuddyMainIndex, minimaxMainIndex:
             break // Static rows — no action on activate.
         case debugLogIndex:
             toggleDebugLog()
@@ -300,6 +336,12 @@ struct AgentSettingsView: View {
                 toggleHooks(provider: .cursor, currentlyOn: hooksInstalled(.cursor))
             } else if i == antigravityHooksIndex {
                 toggleHooks(provider: .antigravity, currentlyOn: hooksInstalled(.antigravity))
+            } else if i == traeHooksIndex {
+                toggleHooks(provider: .trae, currentlyOn: hooksInstalled(.trae))
+            } else if i == workBuddyHooksIndex {
+                toggleHooks(provider: .workbuddy, currentlyOn: hooksInstalled(.workbuddy))
+            } else if i == minimaxHooksIndex {
+                toggleHooks(provider: .minimax, currentlyOn: hooksInstalled(.minimax))
             }
         }
     }
@@ -382,6 +424,9 @@ struct AgentSettingsView: View {
                     case .opencode:    return opencodeMainIndex
                     case .cursor:      return cursorMainIndex
                     case .antigravity: return antigravityMainIndex
+                    case .trae:        return traeMainIndex
+                    case .workbuddy:   return workBuddyMainIndex
+                    case .minimax:     return minimaxMainIndex
                     default:           return 0 // unreachable for static rows
                     }
                 }()
@@ -452,6 +497,15 @@ struct AgentSettingsView: View {
         case .antigravity:
             AntigravityLogoIcon(size: 16, color: SessionLoadingStyle.tint(for: .antigravity))
                 .frame(width: 16, height: 16)
+        case .trae:
+            TraeLogoIcon(size: 16, color: SessionLoadingStyle.tint(for: .trae))
+                .frame(width: 16, height: 16)
+        case .workbuddy:
+            WorkBuddyLogoIcon(size: 16, color: SessionLoadingStyle.tint(for: .workbuddy))
+                .frame(width: 16, height: 16)
+        case .minimax:
+            MiniMaxLogoIcon(size: 16, color: SessionLoadingStyle.tint(for: .minimax))
+                .frame(width: 16, height: 16)
         }
     }
 
@@ -515,6 +569,9 @@ struct AgentSettingsView: View {
             case .opencode:    return opencodeHooksIndex
             case .cursor:      return cursorHooksIndex
             case .antigravity: return antigravityHooksIndex
+            case .trae:        return traeHooksIndex
+            case .workbuddy:   return workBuddyHooksIndex
+            case .minimax:     return minimaxHooksIndex
             }
         }()
         // OpenCode uses a plugin mechanism (installed via `opencode plugin --global`),
@@ -679,6 +736,33 @@ struct AgentSettingsView: View {
                 antigravityHooksInstalled = true
             }
             AppSettings.antigravityHooksEnabled = !currentlyOn
+        case .trae:
+            if currentlyOn {
+                TraeHookInstaller.uninstall()
+                traeHooksInstalled = false
+                AppSettings.traeHooksEnabled = false
+            } else if TraeHookInstaller.installIfNeeded() {
+                traeHooksInstalled = true
+                AppSettings.traeHooksEnabled = true
+            }
+        case .workbuddy:
+            if currentlyOn {
+                WorkBuddyHookInstaller.uninstall()
+                workBuddyHooksInstalled = false
+                AppSettings.workBuddyHooksEnabled = false
+            } else if WorkBuddyHookInstaller.installIfNeeded() {
+                workBuddyHooksInstalled = true
+                AppSettings.workBuddyHooksEnabled = true
+            }
+        case .minimax:
+            if currentlyOn {
+                MiniMaxHookInstaller.uninstall()
+                minimaxHooksInstalled = false
+                AppSettings.minimaxHooksEnabled = false
+            } else if MiniMaxHookInstaller.installIfNeeded() {
+                minimaxHooksInstalled = true
+                AppSettings.minimaxHooksEnabled = true
+            }
         }
     }
 
@@ -740,6 +824,9 @@ struct AgentSettingsView: View {
         case .opencode: return opencodeHooksInstalled || AppSettings.opencodeHooksEnabled
         case .cursor:      return cursorHooksInstalled      || AppSettings.cursorHooksEnabled
         case .antigravity: return antigravityHooksInstalled || AppSettings.antigravityHooksEnabled
+        case .trae:        return traeHooksInstalled        || AppSettings.traeHooksEnabled
+        case .workbuddy:   return workBuddyHooksInstalled   || AppSettings.workBuddyHooksEnabled
+        case .minimax:     return minimaxHooksInstalled     || AppSettings.minimaxHooksEnabled
         }
     }
 
@@ -749,6 +836,9 @@ struct AgentSettingsView: View {
         opencodeHooksInstalled = OpencodeHookInstaller.isInstalled()
         cursorHooksInstalled = CursorHookInstaller.isInstalled()
         antigravityHooksInstalled = AntigravityHookInstaller.isInstalled()
+        traeHooksInstalled = TraeHookInstaller.isInstalled()
+        workBuddyHooksInstalled = WorkBuddyHookInstaller.isInstalled()
+        minimaxHooksInstalled = MiniMaxHookInstaller.isInstalled()
         currentClaudeDir = AppSettings.claudeDirectoryName
     }
 

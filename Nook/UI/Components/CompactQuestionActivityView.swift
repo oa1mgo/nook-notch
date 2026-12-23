@@ -20,7 +20,7 @@ struct CompactQuestionActivityView: View {
 
     private var primarySession: SessionState? {
         sessionMonitor.instances
-            .filter { $0.phase == .waitingForInput && $0.pendingQuestionContext != nil }
+            .filter { sessionMonitor.isAnswerableQuestion($0) }
             .sorted { $0.lastActivity > $1.lastActivity }
             .first
     }
@@ -37,7 +37,7 @@ struct CompactQuestionActivityView: View {
         HStack(spacing: 8) {
             // Left: same pixel-art icon as the permission close-state,
             // tinted amber so it reads as the question sibling.
-            PermissionIndicatorIcon(size: 16, color: TerminalColors.amber)
+            QuestionIndicatorIcon(size: 16, color: TerminalColors.amber)
                 .frame(width: 16, height: 16)
 
             VStack(alignment: .leading, spacing: 0) {

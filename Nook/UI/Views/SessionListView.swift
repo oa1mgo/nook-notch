@@ -9,27 +9,29 @@ import Combine
 import SwiftUI
 
 extension SessionState {
-    /// SOI: row renders InlineApprovalButtons — keyboard Y/N/A target.
-    /// Mirrors InstanceRow action-area branch (SessionListView.swift
-    /// `isWaitingForTerminalApproval || (... && isInteractiveTool)` first,
-    /// then approval buttons). Keep both in sync when either changes.
+    /// SOI: this row renders InlineApprovalButtons (and Y/N/A targets it).
+    ///
+    /// Inline approval requires **both** an approval phase and a live answer
+    /// channel; the channel is a connection-layer fact, so it comes from the
+    /// resolver rather than a stored field.
     ///
     /// Premise: `phase.isWaitingForApproval` matches ONLY
-    /// `.waitingForApproval` (SessionPhase.swift L266-269) — terminal-side
-    /// `.waitingForTerminalApproval` is a different case and is NOT
-    /// included. Targets do not pass through InstanceRow's else-if chain,
-    /// so this exclusivity is what keeps terminal-approval rows out of the
-    /// keyboard target set. Do not "merge" the two phase helpers.
-    var showsInlineApprovalButtons: Bool {
-        guard phase.isWaitingForApproval else { return false }
-        if let tool = pendingToolName, ToolCallItem.kind(of: tool) == .askUserQuestion {
-            return false // branch 1: Go to Terminal, not Y/N/A
+    /// `.waitingForApproval` — terminal-side `.waitingForTerminalApproval` is a
+    /// different case and is NOT included. Do not "merge" the two helpers.
+    func showsInlineApprovalButtons(using resolver: PromptCapabilityResolving) -> Bool {
+        guard phase.isWaitingForApproval, let meta = promptMeta, meta.kind == .permission else {
+            return false
         }
-        return true
+        if let tool = meta.toolName, ToolCallItem.kind(of: tool) == .askUserQuestion {
+            return false // question branch, never Y/N/A
+        }
+        return resolver.canReply(to: meta, session: self)
     }
 
-    /// Always button exists only for OpenCode (mirrors onApproveAlways wiring at call site L195).
-    var canApproveAlways: Bool { showsInlineApprovalButtons && provider == .opencode }
+    /// Always button exists only for OpenCode (mirrors onApproveAlways wiring).
+    func canApproveAlways(using resolver: PromptCapabilityResolving) -> Bool {
+        showsInlineApprovalButtons(using: resolver) && provider == .opencode
+    }
 }
 
 struct SessionListView: View {
@@ -196,33 +198,12 @@ struct SessionListView: View {
     /// Secondary sort: by last user message date (stable - doesn't change when agent responds)
     /// Note: approval requests stay in their date-based position to avoid layout shift
     private var sortedInstances: [SessionState] {
-        sessionMonitor.instances.sorted { a, b in
-            let priorityA = phasePriority(a.phase)
-            let priorityB = phasePriority(b.phase)
-            if priorityA != priorityB {
-                return priorityA < priorityB
-            }
-            // Sort by last user message date (more recent first)
-            // Fall back to lastActivity if no user messages yet
-            let dateA = a.lastUserMessageDate ?? a.lastActivity
-            let dateB = b.lastUserMessageDate ?? b.lastActivity
-            return dateA > dateB
-        }
+        SessionListOrdering.sorted(sessionMonitor.instances)
     }
 
-    /// Rows that render InlineApprovalButtons — keyboard Y/N/A targets (spec §1).
+    /// Rows that render InlineApprovalButtons — keyboard Y/N/A targets.
     private var approvalTargets: [SessionState] {
-        sortedInstances.filter(\.showsInlineApprovalButtons)
-    }
-
-    /// Lower number = higher priority
-    /// Approval requests share priority with processing to maintain stable ordering
-    private func phasePriority(_ phase: SessionPhase) -> Int {
-        switch phase {
-        case .waitingForApproval, .waitingForTerminalApproval, .processing, .compacting: return 0
-        case .waitingForInput: return 1
-        case .idle, .ended: return 2
-        }
+        sortedInstances.filter { sessionMonitor.showsInlineApprovalButtons(for: $0) }
     }
 
     private var instancesList: some View {
@@ -232,10 +213,12 @@ struct SessionListView: View {
                     ForEach(Array(sortedInstances.enumerated()), id: \.element.stableId) { index, session in
                         InstanceRow(
                             session: session,
+                            action: sessionMonitor.resolvedAction(for: session),
                             onFocus: { focusSession(session) },
                             onChat: { openChat(session) },
                             onArchive: { archiveSession(session) },
-                            onReply: session.phase == .waitingForInput ? { replyToQuestion(session) } : nil,
+                            onPromptAction: { performPromptAction(session) },
+                            onOpenApp: { openSession(session) },
                             onApprove: { approveSession(session) },
                             onReject: { rejectSession(session) },
                             onApproveAlways: session.provider == .opencode ? { approveAlwaysSession(session) } : nil,
@@ -272,22 +255,6 @@ struct SessionListView: View {
                       viewModel.keyboardSelectedIndex < sortedInstances.count else { return }
                 openChat(sortedInstances[viewModel.keyboardSelectedIndex])
             }
-            .onReceive(viewModel.$keyboardReplyTrigger) { trigger in
-                guard trigger != nil else { return }
-                viewModel.keyboardReplyTrigger = nil // consume (see above)
-                guard viewModel.contentType == .instances else { return }
-                // Target set + 0/1/2+ rule: reply-shortcut spec §3.2 (shared
-                // resolver with permission Y/N/A below).
-                // Single snapshot: `sortedInstances` re-sorts on every access, and
-                // `highlighted` (by index) + `targets` (by filter) must come from the
-                // same array, else index and membership can disagree.
-                let rows = sortedInstances
-                let idx = viewModel.keyboardSelectedIndex
-                let highlighted = (idx >= 0 && idx < rows.count) ? rows[idx] : nil
-                let targets = rows.filter { $0.phase == .waitingForInput }
-                guard let target = KeyboardTargetResolver.resolve(from: targets, highlighted: highlighted) else { return }
-                replyToQuestion(target)
-            }
         }
     }
 
@@ -307,6 +274,30 @@ struct SessionListView: View {
 
     private func openChat(_ session: SessionState) {
         viewModel.showChat(for: session)
+    }
+
+    /// Execute the resolved prompt action for a row. Approval/reply are
+    /// dispatched by the row's dedicated buttons; this covers the single
+    /// Reply / Open icon plus ⌃R.
+    private func performPromptAction(_ session: SessionState) {
+        switch sessionMonitor.resolvedAction(for: session) {
+        case .replyQuestion:
+            replyToQuestion(session)
+        case .open:
+            openSession(session)
+        case .approvePermission, .none:
+            break
+        }
+    }
+
+    /// Unified Open: terminal focus or desktop-app launch, resolved from the
+    /// precomputed host. Never runs `ps` here.
+    private func openSession(_ session: SessionState) {
+        guard let destination = SessionOpener.live.destination(for: session) else { return }
+        Task { @MainActor in
+            let opened = await SessionOpener.live.open(destination)
+            if opened { viewModel.notchClose(restorePreviousApp: false) }
+        }
     }
 
     private func approveSession(_ session: SessionState) {
@@ -390,7 +381,7 @@ struct SessionListView: View {
         let idx = viewModel.keyboardSelectedIndex // -1 = no highlight (NotchViewModel L118)
         let highlighted = (idx >= 0 && idx < rows.count) ? rows[idx] : nil
         let target: SessionState? = KeyboardTargetResolver.resolve(
-            from: rows.filter(\.showsInlineApprovalButtons), highlighted: highlighted
+            from: rows.filter { sessionMonitor.showsInlineApprovalButtons(for: $0) }, highlighted: highlighted
         )
         guard let target else { return event }
 
@@ -402,7 +393,7 @@ struct SessionListView: View {
             rejectSession(target)
             return nil
         case "a":
-            guard target.canApproveAlways else { return event } // non-OpenCode: pass through
+            guard sessionMonitor.canApproveAlways(for: target) else { return event } // non-OpenCode: pass through
             confirmingSessionId = target.sessionId
             return nil
         default:
@@ -528,14 +519,17 @@ private extension SessionListView {
 
 struct InstanceRow: View {
     let session: SessionState
+    /// Resolved prompt action (single source of truth). `.none` falls through
+    /// to the idle row actions; views never re-derive it from phase/provider.
+    let action: PromptAction
     let onFocus: () -> Void
     let onChat: () -> Void
     let onArchive: () -> Void
-    /// Optional "Reply to question" affordance. When non-nil, a reply icon
-    /// renders next to the archive button and the click opens the chat view
-    /// with the question panel pushed (so the user doesn't need to enter the
-    /// chat view first then re-open the question UI after collapsing the notch).
-    let onReply: (() -> Void)?
+    /// Single Reply / Open affordance implied by `action`.
+    let onPromptAction: () -> Void
+    /// Persistent "Open <App>" action for desktop-hosted sessions (no terminal
+    /// to focus). Shown on every phase, not just when a prompt is pending.
+    let onOpenApp: () -> Void
     let onApprove: () -> Void
     let onReject: () -> Void
     /// Optional "Always allow" affordance. When non-nil, the inline approval
@@ -561,11 +555,19 @@ struct InstanceRow: View {
         case .codex:
             return Color(red: 0.80, green: 0.90, blue: 0.98)
         case .opencode:
-            return Color(red: 0.72, green: 0.95, blue: 0.72)
+            // Derived from the shared provider tint so the badge can never
+            // drift from the icon/spinner color again.
+            return SessionLoadingStyle.tint(for: .opencode)
         case .cursor:
             return Color(red: 0.86, green: 0.86, blue: 0.84)
         case .antigravity:
             return Color(red: 0.84, green: 0.78, blue: 1.0)
+        case .trae:
+            return SessionLoadingStyle.tint(for: .trae)
+        case .workbuddy:
+            return SessionLoadingStyle.tint(for: .workbuddy)
+        case .minimax:
+            return SessionLoadingStyle.tint(for: .minimax)
         }
     }
 
@@ -576,11 +578,17 @@ struct InstanceRow: View {
         case .codex:
             return Color(red: 0.50, green: 0.60, blue: 0.66).opacity(0.40)
         case .opencode:
-            return Color(red: 0.40, green: 0.80, blue: 0.40).opacity(0.28)
+            return SessionLoadingStyle.tint(for: .opencode).opacity(0.20)
         case .cursor:
             return Color(red: 0.12, green: 0.12, blue: 0.12).opacity(0.42)
         case .antigravity:
             return Color(red: 0.62, green: 0.48, blue: 0.98).opacity(0.28)
+        case .trae:
+            return SessionLoadingStyle.tint(for: .trae).opacity(0.26)
+        case .workbuddy:
+            return SessionLoadingStyle.tint(for: .workbuddy).opacity(0.26)
+        case .minimax:
+            return SessionLoadingStyle.tint(for: .minimax).opacity(0.26)
         }
     }
 
@@ -606,6 +614,30 @@ struct InstanceRow: View {
         return ToolCallItem.kind(of: toolName) == .askUserQuestion
     }
 
+    private var openIcon: String {
+        if case .terminal? = session.host { return "terminal" }
+        return "arrow.up.forward.app"
+    }
+
+    /// Desktop-hosted sessions use the agent's own icon (matching the header /
+    /// peek stack) instead of a generic arrow; terminal sessions keep the
+    /// terminal glyph.
+    private var opensDesktopApp: Bool {
+        if case .app = SessionOpener.live.destination(for: session) { return true }
+        return false
+    }
+
+    private var openHelp: String {
+        let base: String
+        switch SessionOpener.live.destination(for: session) {
+        case .app(let target): base = "Open \(target.appName)"
+        case .terminal: base = "Open in Terminal"
+        case nil: base = "Open"
+        }
+        // ⌃R is the keyboard equivalent (NotchView.handleReplyShortcut).
+        return "\(base) (⌃R)"
+    }
+
     /// Status text based on session phase (fallback when no other content)
     private var phaseStatusText: String {
         switch session.phase {
@@ -623,6 +655,8 @@ struct InstanceRow: View {
             return "Idle"
         case .ended:
             return "Ended"
+        case .disconnected:
+            return "Disconnected"
         }
     }
 
@@ -748,19 +782,8 @@ struct InstanceRow: View {
             Spacer(minLength: 0)
 
             // Action icons or approval buttons
-            if isWaitingForTerminalApproval || ((isWaitingForApproval || isWaitingForUserInput) && isInteractiveTool) {
-                // Interactive tools and terminal-side approval prompts need terminal focus.
-                HStack(spacing: 8) {
-                    // Go to Terminal button (only if yabai available)
-                    if isYabaiAvailable {
-                        TerminalButton(
-                            isEnabled: session.isInTmux,
-                            onTap: { onFocus() }
-                        )
-                    }
-                }
-                .transition(.opacity.combined(with: .scale(scale: 0.9)))
-            } else if session.showsInlineApprovalButtons {
+            switch action {
+            case .approvePermission:
                 InlineApprovalButtons(
                     onApprove: onApprove,
                     onReject: onReject,
@@ -769,7 +792,23 @@ struct InstanceRow: View {
                 )
                 .layoutPriority(1)
                 .transition(.opacity.combined(with: .scale(scale: 0.9)))
-            } else {
+            case .replyQuestion:
+                IconButton(
+                    icon: "questionmark.bubble.fill",
+                    hint: "Reply to question (⌃R)"
+                ) {
+                    onPromptAction()
+                }
+            case .open:
+                IconButton(
+                    icon: openIcon,
+                    provider: opensDesktopApp ? session.provider : nil,
+                    hint: openHelp
+                ) {
+                    onPromptAction()
+                }
+                .transition(.opacity.combined(with: .scale(scale: 0.9)))
+            case .none:
                 HStack(spacing: 8) {
                     // Left: Focus (eye) when available — only for tmux+yabai.
                     if session.isInTmux && isYabaiAvailable {
@@ -781,17 +820,26 @@ struct InstanceRow: View {
                     // Push everything else right.
                     Spacer(minLength: 0)
 
-                    // Right cluster: Reply (bubble, when waitingForInput)
-                    // sits immediately to the LEFT of Archive so the two
-                    // primary row actions group together. Archive always
-                    // stays at the far-right edge.
-                    if let onReply, session.phase == .waitingForInput {
-                        IconButton(icon: "questionmark.bubble.fill") {
-                            onReply()
+                    // Desktop-hosted agents (WorkBuddy / Trae / MiniMax, or a
+                    // resolved desktop bundle) have no terminal to focus. Keep
+                    // a persistent Open <App> affordance on the row instead of
+                    // only surfacing it while a prompt is pending.
+                    if opensDesktopApp {
+                        IconButton(
+                            icon: openIcon,
+                            provider: session.provider,
+                            hint: openHelp
+                        ) {
+                            onOpenApp()
                         }
-                        .help("Reply to question (⌃R)")
                     }
-                    if session.phase == .idle || session.phase == .waitingForInput {
+
+                    // A `.disconnected` row (opencode 2.x daemon gone, decision B)
+                    // keeps its history and has no live prompt, so manual archive
+                    // is the only way to clear it before the 24h TTL.
+                    if session.phase == .idle
+                        || session.phase == .waitingForInput
+                        || session.phase == .disconnected {
                         IconButton(icon: "archivebox") {
                             onArchive()
                         }
@@ -833,8 +881,12 @@ struct InstanceRow: View {
             // Same pixel-art icon as the question close-state / panel
             // header, tinted amber so the session row matches the
             // question view. 12pt mirrors the original speech bubble size.
-            PermissionIndicatorIcon(size: 12, color: TerminalColors.amber)
+            QuestionIndicatorIcon(size: 12, color: TerminalColors.amber)
         case .idle, .ended:
+            Circle()
+                .fill(Color.white.opacity(0.2))
+                .frame(width: 6, height: 6)
+        case .disconnected:
             Circle()
                 .fill(Color.white.opacity(0.2))
                 .frame(width: 6, height: 6)
@@ -976,25 +1028,73 @@ struct InlineApprovalButtons: View {
 
 struct IconButton: View {
     let icon: String
+    /// When non-nil, renders the agent's brand icon instead of `icon`.
+    /// Desktop open actions use this so the row matches the header stack.
+    let provider: SessionProvider?
+    /// Hover hint rendered as an inline pill to the LEFT of the icon. A
+    /// floating bubble above/below the row gets clipped by the notch shape or
+    /// the list viewport, so the hint stays inside the row's own bounds.
+    let hint: String?
     let action: () -> Void
 
     @State private var isHovered = false
+
+    init(
+        icon: String,
+        provider: SessionProvider? = nil,
+        hint: String? = nil,
+        action: @escaping () -> Void
+    ) {
+        self.icon = icon
+        self.provider = provider
+        self.hint = hint
+        self.action = action
+    }
 
     var body: some View {
         Button {
             action()
         } label: {
-            Image(systemName: icon)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(isHovered ? .white.opacity(0.8) : .white.opacity(0.4))
-                .frame(width: 24, height: 24)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(isHovered ? Color.white.opacity(0.1) : Color.clear)
-                )
+            Group {
+                if let provider {
+                    AgentIcon(
+                        provider: provider,
+                        size: 13,
+                        color: .white.opacity(isHovered ? 0.9 : 0.55)
+                    )
+                } else {
+                    Image(systemName: icon)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(isHovered ? .white.opacity(0.8) : .white.opacity(0.4))
+                }
+            }
+            .frame(width: 24, height: 24)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(isHovered ? Color.white.opacity(0.1) : Color.clear)
+            )
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+        .overlay(alignment: .trailing) {
+            if let hint, isHovered {
+                Text(hint)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(.white)
+                    .fixedSize()
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(Color.black.opacity(0.65))
+                    )
+                    // 24pt button + 4pt gap: sit fully left of the icon.
+                    .offset(x: -28)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.1), value: isHovered)
     }
 }
 

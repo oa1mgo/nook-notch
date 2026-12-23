@@ -23,7 +23,7 @@ struct QuestionPanelView: View {
     let sessionId: String
     let initialSession: SessionState
     @ObservedObject var sessionMonitor: SessionMonitor
-    let replyProvider: QuestionReplyProvider
+    let replyProvider: (any QuestionReplyProvider)?
     @ObservedObject var viewModel: NotchViewModel
     let onClose: () -> Void
 
@@ -50,7 +50,7 @@ struct QuestionPanelView: View {
         sessionId: String,
         initialSession: SessionState,
         sessionMonitor: SessionMonitor,
-        replyProvider: QuestionReplyProvider,
+        replyProvider: (any QuestionReplyProvider)?,
         viewModel: NotchViewModel,
         onClose: @escaping () -> Void
     ) {
@@ -71,6 +71,10 @@ struct QuestionPanelView: View {
         liveSession ?? initialSession
     }
 
+    private var supportsInlineAnswer: Bool {
+        replyProvider?.supportsInlineAnswer ?? false
+    }
+
     private var context: AskUserQuestionContext? { session.pendingQuestionContext }
 
     /// Binding to the current question's free-text input.
@@ -88,7 +92,7 @@ struct QuestionPanelView: View {
             // still render the "Go to Terminal" button instead of spinning on
             // loadingPlaceholder forever. Only inline-answer providers gate on
             // questions being loaded.
-            if !replyProvider.supportsInlineAnswer {
+            if !supportsInlineAnswer {
                 terminalFallbackCard
             } else if pendingQuestions.isEmpty {
                 loadingPlaceholder
@@ -335,7 +339,7 @@ struct QuestionPanelView: View {
               QuestionPanelLiveState.canSubmit(
                   liveSession: liveSession,
                   activeRequestId: activeRequestId,
-                  supportsInlineAnswer: replyProvider.supportsInlineAnswer
+                  supportsInlineAnswer: supportsInlineAnswer
               ) else {
             return false
         }
@@ -372,10 +376,18 @@ struct QuestionPanelView: View {
                 Text(q.options.map(\.label).joined(separator: " · "))
                     .font(.system(size: 10)).foregroundColor(.white.opacity(0.5))
             }
-            Button("Go to Terminal →") { goToTerminal() }
+            Button(openButtonLabel) { goToTerminal() }
                 .buttonStyle(.borderedProminent).tint(.orange)
         }
         .padding(16)
+    }
+
+    private var openButtonLabel: String {
+        switch SessionOpener.live.destination(for: session) {
+        case .app(let target): return "Open \(target.appName) →"
+        case .terminal: return "Go to Terminal →"
+        case nil: return "Open Agent →"
+        }
     }
 
     private var loadingPlaceholder: some View {
@@ -599,7 +611,7 @@ struct QuestionPanelView: View {
               QuestionPanelLiveState.canSubmit(
                   liveSession: live,
                   activeRequestId: activeRequestId,
-                  supportsInlineAnswer: replyProvider.supportsInlineAnswer
+                  supportsInlineAnswer: supportsInlineAnswer
               ),
               let liveContext = live?.pendingQuestionContext else {
             DebugLog.shared.write("[question-send] BLOCKED stale/inactive session=\(sessionId.prefix(8)) livePhase=\(String(describing: live?.phase)) activeRequestID=\(activeRequestId ?? "<nil>") liveRequestID=\(live?.pendingQuestionContext?.requestId ?? "<nil>")")
@@ -637,6 +649,10 @@ struct QuestionPanelView: View {
         }
 
         Task {
+            guard let replyProvider else {
+                await MainActor.run { errorMessage = "This agent cannot answer from Nook." }
+                return
+            }
             do {
                 DebugLog.shared.write("[question-send] calling replyProvider.sendAnswer requestID=\(liveContext.requestId ?? "<nil>") answers=\(answers)")
                 try await replyProvider.sendAnswer(
@@ -664,10 +680,16 @@ struct QuestionPanelView: View {
             closeIfNeeded()
             return
         }
+        guard let destination = SessionOpener.live.destination(for: session) else {
+            errorMessage = "No terminal or app found for this session."
+            return
+        }
         Task {
-            if let fallback = replyProvider as? TerminalFallbackProvider {
-                let ok = await fallback.focusTerminalForAnswer(session: session)
-                if ok { await MainActor.run { viewModel.notchClose(restorePreviousApp: false) } }
+            let opened = await SessionOpener.live.open(destination)
+            if opened {
+                await MainActor.run { viewModel.notchClose(restorePreviousApp: false) }
+            } else {
+                await MainActor.run { errorMessage = "Couldn't open the agent. Open it manually." }
             }
         }
     }

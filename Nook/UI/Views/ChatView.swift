@@ -28,6 +28,9 @@ struct ChatView: View {
     @State private var previousHistoryCount: Int = 0
     @State private var isBottomVisible: Bool = true
     @State private var focusErrorMessage: String? = nil
+    /// Shown under the Open bar when the launch/focus attempt fails, so the
+    /// button never looks like it did nothing.
+    @State private var openErrorMessage: String? = nil
 
     @FocusState private var isInputFocused: Bool
 
@@ -59,7 +62,7 @@ struct ChatView: View {
         if initialSession.provider == .codex {
             cachedHistory = initialSession.chatItems
             alreadyLoaded = false
-        } else if initialSession.provider == .cursor || initialSession.provider == .antigravity {
+        } else if initialSession.provider == .cursor || initialSession.provider == .antigravity || initialSession.provider == .trae || initialSession.provider == .workbuddy || initialSession.provider == .minimax {
             cachedHistory = initialSession.chatItems
             alreadyLoaded = true
         } else {
@@ -97,43 +100,12 @@ struct ChatView: View {
                     messageList
                 }
 
-                // Bottom bar — provider-agnostic precedence:
-                //   1. .waitingForInput  → opencode ask_user_question
-                //   2. .waitingForApproval with AskUserQuestion → Claude's
-                //      interactive tool prompt
-                //   3. .waitingForApproval with any other tool → permission
-                //      approve/deny bar
-                //   4. else → regular input bar
-                // Unifying cases 1 and 2 onto the same `interactivePromptBar`
-                // so the user sees one consistent "click to focus the
-                // terminal" UX across providers. The top banner that used
-                // to live above the message list for opencode case 1 is
-                // removed in favour of the bottom bar (which sits right
-                // next to the input and is harder to miss).
-                if session.phase == .waitingForInput || session.phase.isWaitingForTerminalApproval {
-                    interactivePromptBar
-                        .transition(.asymmetric(
-                            insertion: .opacity.combined(with: .move(edge: .bottom)),
-                            removal: .opacity
-                        ))
-                } else if let tool = approvalTool {
-                    if ToolCallItem.kind(of: tool) == .askUserQuestion {
-                        interactivePromptBar
-                            .transition(.asymmetric(
-                                insertion: .opacity.combined(with: .move(edge: .bottom)),
-                                removal: .opacity
-                            ))
-                    } else {
-                        approvalBar(tool: tool)
-                            .transition(.asymmetric(
-                                insertion: .opacity.combined(with: .move(edge: .bottom)),
-                                removal: .opacity
-                            ))
-                    }
-                } else {
-                    inputBar
-                        .transition(.opacity)
-                }
+                // Bottom bar — driven by the resolved `PromptAction` only.
+                //   1. approval with a live channel → approve/deny bar
+                //   2. question with a live channel → question prompt bar
+                //   3. no live channel but a reachable host → unified Open bar
+                //   4. plain waiting → status text (no dead affordance)
+                bottomBar
             }
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: isWaitingForApproval)
@@ -244,14 +216,6 @@ struct ChatView: View {
             guard let direction = notification.object as? ChatScrollDirection else { return }
             performKeyboardScroll(direction)
         }
-        .onReceive(viewModel.$keyboardReplyTrigger) { trigger in
-            guard trigger != nil,
-                  viewModel.contentType == .chat(session),
-                  session.phase == .waitingForInput,
-                  session.provider == .opencode else { return }
-            viewModel.notchOpen(reason: .notification)
-            viewModel.pushTo(.question(session))
-        }
     }
 
     // MARK: - Header
@@ -309,22 +273,27 @@ struct ChatView: View {
         if canSendMessages {
             switch session.provider {
             case .opencode:
-                if session.serverPort != nil {
+                if session.opencodeCapabilities?.commandSocketOnly == true {
+                    return "Message to \(name)... (⏎ send · ⌃F/⌃B scroll · ⌃G bottom)"
+                } else if session.serverPort != nil {
                     return "Message to \(name) via server... (⏎ send · ⌃F/⌃B scroll · ⌃G bottom)"
                 } else {
                     return "Message to \(name) via tmux... (⏎ send · ⌃F/⌃B scroll · ⌃G bottom)"
                 }
-            case .claude, .codex, .cursor, .antigravity:
+            case .claude, .codex, .cursor, .antigravity, .trae, .workbuddy, .minimax:
                 return "Message to \(name)... (⏎ send · ⌃F/⌃B scroll · ⌃G bottom)"
             }
         } else {
             switch session.provider {
             case .opencode:
+                if session.phase == .disconnected {
+                    return "Session disconnected — continue it in opencode to reconnect"
+                }
                 // OpenCode has two ways to enable messaging: tmux (legacy)
                 // or the server API (started with --port). Surface both so
                 // users who don't tmux their agent know they have an option.
                 return "Run \(name) inside tmux or with --port to enable messaging"
-            case .claude, .codex, .cursor, .antigravity:
+            case .claude, .codex, .cursor, .antigravity, .trae, .workbuddy, .minimax:
                 return "Open \(name) in tmux to enable messaging"
             }
         }
@@ -342,6 +311,12 @@ struct ChatView: View {
             return "Cursor needs your input"
         case .antigravity:
             return "Antigravity needs your input"
+        case .trae:
+            return "Trae needs your input"
+        case .workbuddy:
+            return "WorkBuddy needs your input"
+        case .minimax:
+            return "MiniMax Code needs your input"
         }
     }
 
@@ -454,6 +429,16 @@ struct ChatView: View {
                     resumeAutoscroll()
                 }
             }
+            .onAppear {
+                // ChatView can be created with pre-populated history (hook
+                // providers such as Trae/Cursor/Antigravity reuse the session
+                // snapshot). No count change fires in that case, so the initial
+                // offset stays wherever SwiftUI put it. Pin it to the visual
+                // bottom after the first layout pass.
+                DispatchQueue.main.async {
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
+            }
             // New messages indicator overlay
             .overlay(alignment: .bottom) {
                 if isAutoscrollPaused && newMessageCount > 0 {
@@ -481,11 +466,24 @@ struct ChatView: View {
     private var canSendMessages: Bool {
         switch session.provider {
         case .opencode:
-            // OpenCode: tmux or server API
-            return (session.isInTmux && session.tty != nil) || session.serverPort != nil
+            // OpenCode: tmux, server API, or a 2.x command-socket-only
+            // instance (the prompt goes through the plugin's session.prompt).
+            // A disconnected 2.x session has lost its service pid, so there is
+            // no command socket to route to — don't accept input that would be
+            // silently dropped while locally flipping the row to processing.
+            let commandSocketReady = session.opencodeCapabilities?.commandSocketOnly == true
+                && session.phase != .disconnected
+                && session.pid != nil
+            return (session.isInTmux && session.tty != nil)
+                || session.serverPort != nil
+                || commandSocketReady
         case .claude, .codex, .cursor, .antigravity:
             // Other providers: tmux only
             return session.isInTmux && session.tty != nil
+        case .trae, .workbuddy, .minimax:
+            // Trae / WorkBuddy / MiniMax Code expose no input API; use the
+            // "Open <app>" action instead.
+            return false
         }
     }
 
@@ -524,6 +522,198 @@ struct ChatView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .zIndex(1) // Render above message list
+    }
+
+    // MARK: - Bottom Bar
+
+    /// Single source of truth for what the waiting session offers.
+    private var promptAction: PromptAction {
+        sessionMonitor.resolvedAction(for: session)
+    }
+
+    @ViewBuilder
+    private var bottomBar: some View {
+        switch promptAction {
+        case .approvePermission:
+            if let tool = approvalTool, ToolCallItem.kind(of: tool) != .askUserQuestion {
+                approvalBar(tool: tool).transition(bottomTransition)
+            } else {
+                interactivePromptBar.transition(bottomTransition)
+            }
+        case .replyQuestion:
+            interactivePromptBar.transition(bottomTransition)
+        case .open:
+            if showsOpenBar, let destination = SessionOpener.live.destination(for: session) {
+                VStack(spacing: 0) {
+                    needsActionBanner
+                    openBar(destination)
+                }
+                .transition(.opacity)
+            } else {
+                // Claude / Cursor / Antigravity terminals keep their composer —
+                // the row-level Open decision must not swallow messaging.
+                inputBar.transition(.opacity)
+            }
+        case .none:
+            if showsOpenBar, let destination = SessionOpener.live.destination(for: session) {
+                // Plain waiting on a desktop-only agent: legacy "Open <App>"
+                // bar with no banner (spec §5.4.1).
+                openBar(destination).transition(.opacity)
+            } else if session.phase.isWaitingForInput
+                || session.phase.isWaitingForApproval
+                || session.phase.isWaitingForTerminalApproval {
+                waitingStatusBar.transition(.opacity)
+            } else {
+                inputBar.transition(.opacity)
+            }
+        }
+    }
+
+    /// Composer replacement rule, unchanged from the pre-refactor behaviour
+    /// (spec §5.4): desktop-only agents always show the Open bar; Codex/OpenCode
+    /// only when desktop-hosted with no messaging path. Everything else keeps
+    /// the composer so tmux messaging never regresses.
+    private var showsOpenBar: Bool {
+        switch session.provider {
+        case .trae, .workbuddy, .minimax:
+            return true
+        case .codex, .opencode:
+            guard !canSendMessages else { return false }
+            if case .desktop = session.host { return true }
+            return false
+        case .claude, .cursor, .antigravity:
+            return false
+        }
+    }
+
+    /// One-line context above the Open bar — without it the bar only says
+    /// "Open <App>" and never why the agent is blocked (spec §5.4.1).
+    private var needsActionBannerText: String? {
+        guard let meta = session.promptMeta else { return nil }
+        switch meta.kind {
+        case .permission:
+            guard let tool = meta.toolName, !tool.isEmpty else {
+                return "Waiting for approval"
+            }
+            return "Waiting for approval: \(tool)"
+        case .question:
+            return "Waiting for your answer"
+        }
+    }
+
+    @ViewBuilder
+    private var needsActionBanner: some View {
+        if let text = needsActionBannerText {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.bubble")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(TerminalColors.amber)
+                Text(text)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(primaryTextColor.opacity(0.7))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+        }
+    }
+
+    private var bottomTransition: AnyTransition {
+        .asymmetric(
+            insertion: .opacity.combined(with: .move(edge: .bottom)),
+            removal: .opacity
+        )
+    }
+
+    /// Unified Open bar for sessions whose hooks cannot answer inline:
+    /// terminal focus or desktop-app launch, resolved from the precomputed
+    /// host (never probes `ps` here).
+    private func openBar(_ destination: SessionOpenDestination) -> some View {
+        let label: String
+        switch destination {
+        case .app(let target): label = "Open \(target.appName)"
+        case .terminal: label = "Open Terminal"
+        }
+        let tint = SessionLoadingStyle.tint(for: session.provider)
+        return VStack(spacing: 4) {
+            HStack(spacing: 8) {
+                Spacer(minLength: 8)
+
+                Button {
+                    open(destination)
+                } label: {
+                    HStack(spacing: 8) {
+                        AgentIcon(provider: session.provider, size: 15, color: tint)
+                        Text(label)
+                            .font(.system(size: 12, weight: .medium))
+                        Text("⌘O")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(primaryTextColor.opacity(0.5))
+                    }
+                    .foregroundColor(primaryTextColor)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14)
+                            .fill(Color.white.opacity(0.08))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("o", modifiers: .command)
+            }
+
+            if let openErrorMessage {
+                Text(openErrorMessage)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(TerminalColors.amber)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .zIndex(1)
+    }
+
+    /// Plain waiting without an inline channel or a reachable host: explain
+    /// where to respond instead of rendering a dead button.
+    private var waitingStatusBar: some View {
+        HStack(spacing: 8) {
+            Spacer(minLength: 8)
+            Text("Waiting for you in \(session.provider.displayName)")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(primaryTextColor.opacity(0.7))
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .zIndex(1)
+    }
+
+    private func open(_ destination: SessionOpenDestination) {
+        // Clear any previous failure before retrying.
+        openErrorMessage = nil
+        let targetName: String
+        switch destination {
+        case .app(let target): targetName = target.appName
+        case .terminal: targetName = "terminal"
+        }
+        Task { @MainActor in
+            let opened = await SessionOpener.live.open(destination)
+            if opened {
+                viewModel.notchClose(restorePreviousApp: false)
+            } else {
+                // Keep the notch open and say why: a silently dead button is
+                // indistinguishable from a slow launch.
+                DebugLog.shared.write("[chat] open failed destination=\(destination)")
+                openErrorMessage = "Couldn't open \(targetName). Launch it manually."
+            }
+        }
     }
 
     // MARK: - Approval Bar
@@ -705,38 +895,69 @@ struct ChatView: View {
         // prompt appears in the chat even if opencode's
         // message.part.updated(type=text) never reaches Nook.
         Task {
-            await sendToSession(text)
-            await SessionStore.shared.process(.opencodePromptSubmitted(
-                sessionId: sessionId, cwd: session.cwd, prompt: text
-            ))
+            let sent = await sendToSession(text)
+            if sent {
+                await SessionStore.shared.process(.opencodePromptSubmitted(
+                    sessionId: sessionId, cwd: session.cwd, prompt: text
+                ))
+            }
         }
     }
 
-    private func sendToSession(_ text: String) async {
+    /// Returns whether the message was dispatched to some channel. The local
+    /// optimistic user-prompt event must only fire on a dispatched send.
+    private func sendToSession(_ text: String) async -> Bool {
         switch session.provider {
         case .opencode:
-            await sendToOpenCode(text)
+            return await sendToOpenCode(text)
         case .claude, .codex, .cursor, .antigravity:
             await sendToTmux(text)
+            return true
+        case .trae, .workbuddy, .minimax:
+            // Desktop-only agents have no message-input API; the composer
+            // never appears.
+            return false
         }
     }
 
-    private func sendToOpenCode(_ text: String) async {
+    private func sendToOpenCode(_ text: String) async -> Bool {
+        // opencode 2.x: no HTTP server port; the prompt goes through the
+        // plugin's command socket → ctx.session.prompt. Gated on the declared
+        // capability — serverPort == nil alone must not pick this path (a
+        // 1.x TUI may also lack a server port and needs tmux instead).
+        if session.opencodeCapabilities?.commandSocketOnly == true {
+            // A disconnected 2.x session cleared its pid; with no command
+            // socket the fire-and-forget write would be dropped silently.
+            guard session.phase != .disconnected, let pid = session.pid else {
+                DebugLog.shared.write("[ChatView] send FAILED: no live command socket session=\(session.sessionId.prefix(12)) pid=\(session.pid ?? -1)")
+                return false
+            }
+            DebugLog.shared.write("[ChatView] send via session.prompt session=\(session.sessionId.prefix(12)) pid=\(pid)")
+            OpencodeCommandSocket.shared.sendCommand([
+                "cmd": "session.prompt",
+                "sessionId": session.sessionId,
+                "text": text,
+                "directory": session.cwd,
+            ], pid: pid)
+            return true
+        }
+
         // 优先 tmux（OpenCode TUI 模式下唯一可靠的通道）
         if session.isInTmux, let tty = session.tty,
            let target = await findTmuxTarget(tty: tty) {
             DebugLog.shared.write("[ChatView] send via tmux target=\(target) session=\(session.sessionId.prefix(12))")
             _ = await ToolApprovalHandler.shared.sendMessage(text, to: target)
-            return
+            return true
         }
 
         // fallback: server HTTP API（仅 opencode serve 模式）
         guard let port = session.serverPort else {
             DebugLog.shared.write("[ChatView] send FAILED: no tmux and no serverPort session=\(session.sessionId.prefix(12))")
-            return
+            return false
         }
         DebugLog.shared.write("[ChatView] send via server API port=\(port) session=\(session.sessionId.prefix(12))")
         await sendViaServerAPI(text: text, port: port)
+        return true
     }
 
     private func sendViaServerAPI(text: String, port: Int) async {
@@ -1702,6 +1923,9 @@ struct ChatInteractivePromptBar: View {
         case .opencode: return "OpenCode needs your input"
         case .cursor: return "Cursor needs your input"
         case .antigravity: return "Antigravity needs your input"
+        case .trae: return "Trae needs your input"
+        case .workbuddy: return "WorkBuddy needs your input"
+        case .minimax: return "MiniMax Code needs your input"
         }
     }
 
@@ -1715,6 +1939,9 @@ struct ChatInteractivePromptBar: View {
         case .opencode: return "OpenCode"
         case .cursor: return "Cursor"
         case .antigravity: return "Antigravity"
+        case .trae: return "Trae"
+        case .workbuddy: return "WorkBuddy"
+        case .minimax: return "MiniMax Code"
         }
     }
 

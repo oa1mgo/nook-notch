@@ -22,7 +22,16 @@ class SessionMonitor: ObservableObject {
 
     private var cancellables = Set<AnyCancellable>()
 
-    init() {
+    /// Capability checks go through this resolver so views never re-derive
+    /// "can I answer this prompt" from provider/phase alone.
+    private let capabilityResolver: PromptCapabilityResolving
+
+    convenience init() {
+        self.init(capabilityResolver: LivePromptCapabilityResolver())
+    }
+
+    init(capabilityResolver: PromptCapabilityResolving) {
+        self.capabilityResolver = capabilityResolver
         SessionStore.shared.sessionsPublisher
             .receive(on: DispatchQueue.main)
             .sink { [weak self] sessions in
@@ -47,6 +56,32 @@ class SessionMonitor: ObservableObject {
 
     // MARK: - Permission Handling
 
+    /// Resolved action for a waiting session. UI consumes the result directly.
+    func resolvedAction(for session: SessionState) -> PromptAction {
+        promptAction(for: session, resolver: capabilityResolver, opener: .live)
+    }
+
+    func canReply(to prompt: PromptMeta, session: SessionState) -> Bool {
+        capabilityResolver.canReply(to: prompt, session: session)
+    }
+
+    /// Question-entry gate shared by the compact chip, auto-expand, and ⌃R
+    /// (spec §5.4): a `.question` prompt whose live answer channel is still
+    /// connected — `requestId != nil` for OpenCode. Plain waiting never
+    /// qualifies, so no entry point can render a dead question affordance.
+    func isAnswerableQuestion(_ session: SessionState) -> Bool {
+        guard let meta = session.promptMeta, meta.kind == .question else { return false }
+        return capabilityResolver.canReply(to: meta, session: session)
+    }
+
+    func showsInlineApprovalButtons(for session: SessionState) -> Bool {
+        session.showsInlineApprovalButtons(using: capabilityResolver)
+    }
+
+    func canApproveAlways(for session: SessionState) -> Bool {
+        session.canApproveAlways(using: capabilityResolver)
+    }
+
     func approvePermission(sessionId: String) {
         Task {
             guard let session = await SessionStore.shared.session(for: sessionId),
@@ -65,6 +100,7 @@ class SessionMonitor: ObservableObject {
                 Self.logger.info("approvePermission: sending permission.reply to opencode requestId=\(requestId, privacy: .public) pid=\(session.pid ?? -1, privacy: .public) cwd=\(session.cwd, privacy: .public)")
                 OpencodeCommandSocket.shared.sendCommand([
                     "cmd": "permission.reply",
+                    "sessionId": sessionId,
                     "requestId": requestId,
                     "reply": "once",
                     "directory": session.cwd,
@@ -108,6 +144,7 @@ class SessionMonitor: ObservableObject {
 
             OpencodeCommandSocket.shared.sendCommand([
                 "cmd": "permission.reply",
+                "sessionId": sessionId,
                 "requestId": requestId,
                 "reply": always ? "always" : "once",
                 "directory": session.cwd,
@@ -130,6 +167,7 @@ class SessionMonitor: ObservableObject {
             if let requestId = permission.opencodeRequestId {
                 OpencodeCommandSocket.shared.sendCommand([
                     "cmd": "permission.reply",
+                    "sessionId": sessionId,
                     "requestId": requestId,
                     "reply": "reject",
                     "directory": session.cwd,

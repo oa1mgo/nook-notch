@@ -1,0 +1,39 @@
+{"ts":1797489166578,"type":"integration.updated","data":{},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489166579,"type":"provider.updated","data":{},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489166579,"type":"model.updated","data":{},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489166579,"type":"agent.updated","data":{},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489166579,"type":"command.updated","data":{},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489166579,"type":"skill.updated","data":{},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489166579,"type":"artifact.updated","data":{},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489166579,"type":"websearch.updated","data":{},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489166579,"type":"reference.updated","data":{},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489166579,"type":"plugin.updated","data":{},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489166579,"type":"session.inbox.enqueued","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb","inboxID":"msg_282b4081f0017WiMIcNFHbNKPW","item":{"type":"user","payload":{"text":"Reply with exactly: ok","files":[]},"delivery":"steer"}},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489166588,"type":"session.execution.started","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb"}}
+{"ts":1797489166590,"type":"session.instructions.updated","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb","delta":{"core/codemode":"446d62947e46260d7ef247aa6d47d10b5726a638cc21958fc867c09fe11f579e","core/skill-guidance":"5e5d634e9efb6fcecb03aa516b8d859701efc43bf0957a7bd51ba64b5bc313d4","core/instructions":"a38be8e3f33c87d91d0d1220b34d041bbe3ecf076f9cabd52bc5f1427df4fce0","core/date":"ed2c6ba44e5d5e4181b6d2d5a308d4d3cbdffc98e9b08e5459459ab5b7a18171","core/environment":"0cd6845d98209569bbbcb7cf42182b11e71bb37ea1c6b7ffa064925333f77fde"}},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489166590,"type":"session.inbox.delivered","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb","inboxID":"msg_282b4081f0017WiMIcNFHbNKPW"},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489169581,"type":"session.usage.updated","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb","cost":0,"tokens":{"input":215,"output":5,"reasoning":63,"cache":{"read":256,"write":0}}}}
+{"ts":1797489169581,"type":"session.renamed","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb","title":"Reply with exactly ok"},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489169673,"type":"models-dev.refreshed","data":{}}
+{"ts":1797489169673,"type":"integration.updated","data":{},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489169673,"type":"provider.updated","data":{},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489169673,"type":"model.updated","data":{},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489169673,"type":"provider.updated","data":{},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489169673,"type":"model.updated","data":{},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489169673,"type":"provider.updated","data":{},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489169673,"type":"model.updated","data":{},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489169677,"type":"session.step.started","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb","assistantMessageID":"msg_282b4090c0016yPro8PD9ZrsUb","agent":"build","model":{"id":"deepseek-v4.1-flash-free","providerID":"opencode"},"started":1797489166606},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489169677,"type":"session.step.first-token","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb","assistantMessageID":"msg_282b4090c0016yPro8PD9ZrsUb"},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489169677,"type":"session.reasoning.started","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb","assistantMessageID":"msg_282b4090c0016yPro8PD9ZrsUb","ordinal":0,"native":{"reasoningField":"reasoning_content"}},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489169781,"type":"session.reasoning.delta","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb","assistantMessageID":"msg_282b4090c0016yPro8PD9ZrsUb","ordinal":0,"delta":"The"},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489169921,"type":"session.reasoning.delta","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb","assistantMessageID":"msg_282b4090c0016yPro8PD9ZrsUb","ordinal":0,"delta":" user asked to reply with exactly \"ok\". But the system prompt mentions \"You are an AI assistant accessed via an API"},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489172531,"type":"session.reasoning.delta","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb","assistantMessageID":"msg_282b4090c0016yPro8PD9ZrsUb","ordinal":0,"delta":".\" There's no conflict. Just reply \"ok\".\n\nWait, the injected instructions mention \"When the user asks you to reply with a single word... output only that word\". Actually that's not in this conversation. The user just said \"Reply with exactly: ok\". So I respond with ok."},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489172531,"type":"session.text.started","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb","assistantMessageID":"msg_282b4090c0016yPro8PD9ZrsUb","ordinal":0},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489172539,"type":"session.reasoning.ended","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb","assistantMessageID":"msg_282b4090c0016yPro8PD9ZrsUb","ordinal":0,"text":"The user asked to reply with exactly \"ok\". But the system prompt mentions \"You are an AI assistant accessed via an API.\" There's no conflict. Just reply \"ok\".\n\nWait, the injected instructions mention \"When the user asks you to reply with a single word... output only that word\". Actually that's not in this conversation. The user just said \"Reply with exactly: ok\". So I respond with ok.","native":{"reasoningField":"reasoning_content"}},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489172539,"type":"session.text.delta","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb","assistantMessageID":"msg_282b4090c0016yPro8PD9ZrsUb","ordinal":0,"delta":"ok"},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489172539,"type":"session.text.ended","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb","assistantMessageID":"msg_282b4090c0016yPro8PD9ZrsUb","ordinal":0,"text":"ok"},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489172539,"type":"session.step.streamed","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb","assistantMessageID":"msg_282b4090c0016yPro8PD9ZrsUb"},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489172540,"type":"session.step.ended","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb","assistantMessageID":"msg_282b4090c0016yPro8PD9ZrsUb","finish":"stop","rawFinish":"stop","cost":0,"tokens":{"input":6132,"output":2,"reasoning":86,"cache":{"read":1024,"write":0}}},"location":{"directory":"/private/tmp/nook-verify/work"}}
+{"ts":1797489172540,"type":"session.usage.updated","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb","cost":0,"tokens":{"input":6347,"output":7,"reasoning":149,"cache":{"read":1280,"write":0}}}}
+{"ts":1797489172543,"type":"session.execution.succeeded","data":{"sessionID":"ses_d7d4bf7ffffeBh1s0g4ILbl5Cb"}}
+{"ts":1797489172575,"type":"location.shutdown","data":{},"location":{"directory":"/private/tmp/nook-verify/work"}}

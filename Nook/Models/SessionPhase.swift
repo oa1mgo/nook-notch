@@ -134,6 +134,31 @@ extension PermissionContext: Equatable {
     }
 }
 
+/// Why a session is waiting for the user. Must be supplied by the ingress
+/// because permission and question can share the same phase (`waitingForInput`).
+enum PromptKind: Equatable, Sendable {
+    case permission
+    case question
+}
+
+/// Ephemeral metadata for the current waiting prompt.
+///
+/// Stored on `SessionState` rather than a connection layer: it describes what
+/// the user is being asked, not how the answer is delivered. `phase.didSet`
+/// clears it on every exit from a waiting phase; `enterWaiting` rewrites it on
+/// waiting→waiting transitions.
+struct PromptMeta: Equatable, Sendable {
+    let kind: PromptKind
+    let toolName: String?
+    let summary: String?
+
+    nonisolated init(kind: PromptKind, toolName: String? = nil, summary: String? = nil) {
+        self.kind = kind
+        self.toolName = toolName
+        self.summary = summary
+    }
+}
+
 /// Explicit session phases - the state machine
 enum SessionPhase: Sendable {
     /// Session is idle, waiting for user input or new activity
@@ -158,6 +183,21 @@ enum SessionPhase: Sendable {
     /// Session has ended
     case ended
 
+    /// The provider process/service backing this session went away, but the
+    /// session row and its history are kept.
+    ///
+    /// This is deliberately NOT `.ended`: `SessionStore.recheckAllSessions()`
+    /// deletes any session whose phase is `.ended` (every 3 seconds), and
+    /// `.ended` is a terminal phase, so a session marked ended could neither
+    /// survive nor be revived.
+    ///
+    /// Used by opencode 2.x command-socket-only sessions, whose pid belongs to
+    /// the shared opencode daemon rather than to a user-owned process: the
+    /// daemon's lifetime is not the user's intent, so batch-removing sessions
+    /// on daemon exit would wipe the UI while the user never closed opencode.
+    /// See `docs/specs/2026-06-17-opencode-v1.17-compatibility-matrix.md` §4.3.
+    case disconnected
+
     // MARK: - State Machine Transitions
 
     /// Check if a transition to the target phase is valid
@@ -171,9 +211,22 @@ enum SessionPhase: Sendable {
         case (_, .ended):
             return true
 
+        // Any live state can transition to disconnected. `.ended` stays
+        // terminal, so it is excluded above.
+        case (_, .disconnected):
+            return true
+
+        // A disconnected session can come back when its provider returns.
+        case (.disconnected, .processing):
+            return true
+        case (.disconnected, .idle):
+            return true
+
         // Idle transitions
         case (.idle, .processing):
             return true
+        case (.idle, .waitingForInput):
+            return true  // Direct question/notification on idle session
         case (.idle, .waitingForApproval):
             return true  // Direct permission request on idle session
         case (.idle, .waitingForTerminalApproval):
@@ -196,6 +249,10 @@ enum SessionPhase: Sendable {
         // WaitingForInput transitions
         case (.waitingForInput, .processing):
             return true
+        case (.waitingForInput, .waitingForApproval):
+            return true  // Question resolved, next tool needs approval
+        case (.waitingForInput, .waitingForTerminalApproval):
+            return true  // Question resolved, next tool needs terminal approval
         case (.waitingForInput, .idle):
             return true  // Can become idle
         case (.waitingForInput, .compacting):
@@ -250,6 +307,13 @@ enum SessionPhase: Sendable {
         default:
             return false
         }
+    }
+
+    /// Whether this phase is any of the three waiting states.
+    ///
+    /// Used by `SessionState.phase.didSet` to clear `promptMeta` on exit.
+    nonisolated var isWaiting: Bool {
+        needsAttention
     }
 
     /// Whether this phase indicates active processing
@@ -317,6 +381,7 @@ extension SessionPhase: Equatable {
             return ctx1 == ctx2
         case (.compacting, .compacting): return true
         case (.ended, .ended): return true
+        case (.disconnected, .disconnected): return true
         default: return false
         }
     }
@@ -341,6 +406,8 @@ extension SessionPhase: CustomStringConvertible {
             return "compacting"
         case .ended:
             return "ended"
+        case .disconnected:
+            return "disconnected"
         }
     }
 }
